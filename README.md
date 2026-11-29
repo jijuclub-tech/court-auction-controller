@@ -40,6 +40,10 @@ SQLite DB(`controller.db`)에 상태가 자동 저장됩니다.
 
 ---
 
+## 관제기 사람 호출과 휴대폰 알림
+
+[관제기 사람 호출과 BIDGUARD Web Push](docs/HUMAN_CALL_WEB_PUSH.md)에서 관리자 콘솔과 수집기 연동 방식 및 현장 시험 항목을 확인합니다.
+
 ## 파일 수신기 8771 운영
 
 파일 업로드 장애나 재설치 작업을 시작하기 전에 [8771 복구 및 인수 기준](docs/UPLOAD_RELAY_8771_RUNBOOK.md)과 최신 현장 인수 기록을 확인합니다.
