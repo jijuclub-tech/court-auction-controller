@@ -159,5 +159,9 @@ def route(handler, method, path, query, controller_db):
             code, result = _create(db, identity, uid, data, api)
         else:
             code, result = _process(db, _id(cid), identity, operation, data, store, api)
+    if cid is None and code == 201:
+        # 새 화면 확인 티켓 → 사람호출 PWA 에도 FCM 알림(기존 콘솔 VAPID 알림은 그대로)
+        import human_call_fcm
+        human_call_fcm.notify_event(controller_db, {"type": "human_call_ticket", "id": result["call_id"], "collector": identity})
     handler._json(code, {"ok": code < 400, **result})
     return True

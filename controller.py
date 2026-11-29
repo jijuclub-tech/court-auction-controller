@@ -48,6 +48,7 @@ import performance
 import site_map_ingest
 import collector_dispatch
 import human_call_bridge
+import human_call_fcm
 import collector_key_wallet_T_v0_2 as device_keys
 
 VERSION = "S-0.1.2-CONTROL+T-v0.2-KEYS"
@@ -173,6 +174,11 @@ def is_security(text):
 
 def notify(payload):
     """BIDGUARD call channel (same channel as member verification, per manager)."""
+    # 사람호출 PWA(FCM) — 기존 NOTIFY_URL 경로와 '함께' 보낸다. 설정이 없으면 아무 것도 하지 않음.
+    try:
+        human_call_fcm.notify_event(db, payload)
+    except Exception:
+        pass
     if not NOTIFY_URL:
         return
     def send():
@@ -312,6 +318,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"ok": False})
             return self._answer(p.rsplit("/", 1)[1], self._body(), who="grok_bot", only_kind="ask")
         if human_call_bridge.route(self, method, p, q, db):
+            return
+        if human_call_fcm.route(self, method, p, q, db, ADMIN_TOKEN, SHOTS):
             return
         if p == "/api/collector/key/claim" and method == "POST":
             return self._claim_collector_key(self._body())
