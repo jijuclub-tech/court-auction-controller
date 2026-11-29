@@ -1,0 +1,12 @@
+{
+  "name": "BIDGUARD 사람호출",
+  "short_name": "사람호출",
+  "description": "BIDGUARD 관제기 수집기 사용자 확인 요청 알림·응답 (관리인 전용)",
+  "start_url": "/hc/",
+  "scope": "/hc/",
+  "display": "standalone",
+  "background_color": "#eef6ff",
+  "theme_color": "#1c4f8e",
+  "lang": "ko",
+  "icons": [{ "src": "/hc/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
