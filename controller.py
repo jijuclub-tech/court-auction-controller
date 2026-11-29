@@ -47,6 +47,7 @@ import learning
 import performance
 import site_map_ingest
 import collector_dispatch
+import human_call_bridge
 import collector_key_wallet_T_v0_2 as device_keys
 
 VERSION = "S-0.1.2-CONTROL+T-v0.2-KEYS"
@@ -310,6 +311,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self._bot():
                 return self._json(403, {"ok": False})
             return self._answer(p.rsplit("/", 1)[1], self._body(), who="grok_bot", only_kind="ask")
+        if human_call_bridge.route(self, method, p, q, db):
+            return
         if p == "/api/collector/key/claim" and method == "POST":
             return self._claim_collector_key(self._body())
         if p == "/api/collector/connect" and method == "POST":
