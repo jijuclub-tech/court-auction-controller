@@ -37,10 +37,11 @@ import ssl
 import threading
 import time
 import uuid
+from contextlib import closing
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import Request, urlopen
 
 import learning
@@ -562,7 +563,67 @@ class Handler(BaseHTTPRequestHandler):
         return d
 
     # ---- manager (admin) API ----
+    def _inbox(self, path, query):
+        prefix = "/api/admin/received-files"
+        download = path != prefix
+        try:
+            before = int(query.get("before", "0"))
+            if not 0 <= before < 2**63:
+                raise ValueError()
+        except ValueError:
+            return self._json(400, {"ok": False, "error": "invalid cursor"})
+
+        match = re.fullmatch(r"/([1-9][0-9]{0,18})/([a-f0-9]{64})", path[len(prefix):])
+        if download and (not match or int(match[1]) >= 2**63):
+            return self._json(404, {"ok": False, "error": "file not found"})
+
+        inbox = os.environ.get("CONTROLLER_RELAY_INBOX")
+        if not inbox:
+            return self._json(503, {"ok": False, "error": "수신 DB가 설정되지 않았습니다."})
+        uri = Path(inbox).resolve().as_uri() + "?mode=ro"
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as con:
+                con.row_factory = sqlite3.Row
+                if download:
+                    row = con.execute(
+                        "SELECT name,data FROM inbox WHERE rowid=? AND digest=?",
+                        (int(match[1]), match[2]),
+                    ).fetchone()
+                else:
+                    sql = "SELECT rowid AS id,device,digest,name,length(data) AS size FROM inbox"
+                    where = " WHERE rowid < ?" if before else ""
+                    rows = con.execute(
+                        sql + where + " ORDER BY rowid DESC LIMIT 51", (before,) if before else (),
+                    ).fetchall()
+        except sqlite3.Error:
+            return self._json(503, {"ok": False, "error": "수신 DB를 읽을 수 없습니다."})
+
+        if not download:
+            return self._json(200, {"ok": True, "files": [
+                {**dict(item), "id": str(item["id"])} for item in rows[:50]
+            ], "next_before": str(rows[49]["id"]) if len(rows) > 50 else None})
+        if row is None:
+            return self._json(404, {"ok": False, "error": "file not found"})
+        data = row["data"]
+        if hashlib.sha256(data).hexdigest() != match[2]:
+            return self._json(500, {"ok": False, "error": "저장된 파일의 SHA-256이 일치하지 않습니다."})
+        name = re.sub(r"[\x00-\x1f\x7f/\\]", "_", row["name"]).strip(". ") or "download"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(name, safe=""))
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _admin_route(self, method, p, q):
+        if method == "GET" and (p == "/api/admin/received-files" or
+                                p.startswith("/api/admin/received-files/")):
+            return self._inbox(p, q)
         if method == "GET" and p == "/api/admin/state":
             with db() as con:
                 return self._json(200, {

@@ -111,6 +111,7 @@ td,th{padding:10px 8px}
  <button data-t="orders">지시서</button>
  <button data-t="updates">프로그램 갱신</button>
  <button data-t="performance">성과 통계</button>
+ <button data-t="inbox">수신 자료</button>
  <button data-t="logs">기록</button>
 </nav>
 <main>
@@ -118,6 +119,15 @@ td,th{padding:10px 8px}
  <div class="row"><h2>✦ AI 비서 관제실</h2><span class="pill wait">상태는 연결 설정 기준 · 실시간 가동 검증 아님</span><button onclick="tab('assistants')">전체 비서 보기</button></div>
  <div id="assistQuickCards" class="assistGrid"></div>
 </div>
+<section id="t_inbox">
+ <div class="card">
+  <h2>수신 자료</h2>
+  <button id="inboxRefresh">최신 목록</button>
+  <button id="inboxNext" disabled>이전 자료 더 보기</button>
+  <p id="inboxStatus" role="status"></p>
+  <div id="inboxFiles"></div>
+ </div>
+</section>
 <section id="t_assistants">
  <div class="card"><h2>AI 비서단 · COMMAND CREW</h2>
  <p class="mut">역할별 비서가 각각 기존 기능 화면으로 연결됩니다. 상태 표시는 서버가 제공하는 설정값만 사용하며, 실제 API 호출·수집 성공을 의미하지 않습니다.</p>
@@ -267,15 +277,76 @@ async function api(path, body, raw){
 }
 function showLogin(m){$('login').style.display='flex';$('loginmsg').textContent=m||'';}
 async function login(){T=$('tok').value.trim();if(!T)return;sessionStorage.setItem('ctok',T);if($('remember').checked)localStorage.setItem('ctok',T);
-  try{await load(true);$('login').style.display='none';}catch(e){}}
-function logout(){sessionStorage.removeItem('ctok');localStorage.removeItem('ctok');T='';showLogin();}
+  try{await load(true);$('login').style.display='none';if(location.hash==='#inbox') loadInbox();}catch(e){}}
+function logout(){sessionStorage.removeItem('ctok');localStorage.removeItem('ctok');T='';$('inboxFiles').replaceChildren();showLogin();}
 function enableSound(){sound=true;try{audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();}catch(e){}$('soundbtn').textContent='🔔 소리 켜짐';
   if('Notification' in window && Notification.permission==='default')Notification.requestPermission();}
 function beep(){if(!sound||!audioCtx)return;const o=audioCtx.createOscillator(),g=audioCtx.createGain();o.frequency.value=880;o.connect(g);g.connect(audioCtx.destination);
   g.gain.setValueAtTime(.2,audioCtx.currentTime);o.start();o.stop(audioCtx.currentTime+.35);}
 
+const inboxPath = '/api/admin/received-files';
+let inboxBefore = null;
+let inboxRequest = 0;
+
+async function loadInbox(before = null) {
+  const request = ++inboxRequest;
+  const token = T;
+  $('inboxNext').disabled = true;
+  $('inboxStatus').textContent = '조회 중…';
+  if (!before) { inboxBefore = null; $('inboxFiles').replaceChildren(); }
+  try {
+    const result = await api(inboxPath + (before ? '?before=' + before : ''));
+    if (request !== inboxRequest || token !== T) return;
+    for (const file of result.files) {
+      const row = document.createElement('p');
+      const button = document.createElement('button');
+      button.textContent = '다운로드';
+      button.onclick = () => downloadInbox(file, button);
+      row.append(file.name + ' · ' + file.device + ' · ' + file.size + ' B ', button);
+      $('inboxFiles').append(row);
+    }
+    inboxBefore = result.next_before;
+    $('inboxStatus').textContent = $('inboxFiles').childElementCount ? '' : '수신 자료가 없습니다.';
+  } catch (error) {
+    if (request === inboxRequest && token === T)
+      $('inboxStatus').textContent = '조회 실패 (' + error.message + ')';
+  } finally {
+    if (request === inboxRequest && token === T)
+      $('inboxNext').disabled = !inboxBefore;
+  }
+}
+
+async function downloadInbox(file, button) {
+  const token = T;
+  button.disabled = true;
+  try {
+    const response = await fetch(inboxPath + '/' + file.id + '/' + file.digest,
+      {headers: {'X-Admin-Token': token}});
+    if (response.status === 403) showLogin('토큰이 맞지 않습니다.');
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.error || response.status);
+    }
+    const blob = await response.blob();
+    if (token !== T) return;
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = file.name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    toast('다운로드 실패 (' + error.message + ')');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+$('inboxRefresh').onclick = () => loadInbox();
+$('inboxNext').onclick = () => loadInbox(inboxBefore);
+
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>tab(b.dataset.t));
-function tab(t){if(t==='performance' && T){if(!$('perfDate').value)$('perfDate').value=perfKstDay();loadPerformance().catch(()=>{});loadPerformanceIncidents().catch(()=>{});}
+function tab(t){if(t==='inbox' && T) loadInbox();if(t==='performance' && T){if(!$('perfDate').value)$('perfDate').value=perfKstDay();loadPerformance().catch(()=>{});loadPerformanceIncidents().catch(()=>{});}
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
   document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id==='t_'+t));location.hash=t;}
 tab((location.hash||'#calls').slice(1).split('#')[0]||'calls');
