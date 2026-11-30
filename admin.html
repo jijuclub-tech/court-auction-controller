@@ -216,6 +216,11 @@ td,th{padding:10px 8px}
 </section>
 
 <section id="t_performance">
+ <div class="card"><h2>감정평가서 다운로드</h2>
+  <p class="mut">전체 수집기에서 검증 성공으로 보고한 건수입니다. 한국시간 기준이며, 이번 주는 월요일부터 집계합니다.</p>
+  <div class="row" id="appraisalCounts" aria-live="polite">조회 대기</div>
+  <button onclick="loadAppraisalCounts()">새로고침</button>
+ </div>
  <div class="card"><h2>수집 성과 통계 · 수집기 보고 기준</h2>
   <p class="mut">파일을 다시 세지 않고 관제기 SQLite 누적 집계를 조회합니다. 수집기가 아직 실적을 보내지 않았으면 '보고 없음'으로 표시합니다. 날짜는 한국시간 기준입니다.</p>
   <div class="row">
@@ -275,7 +280,7 @@ function beep(){if(!sound||!audioCtx)return;const o=audioCtx.createOscillator(),
   g.gain.setValueAtTime(.2,audioCtx.currentTime);o.start();o.stop(audioCtx.currentTime+.35);}
 
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>tab(b.dataset.t));
-function tab(t){if(t==='performance' && T){if(!$('perfDate').value)$('perfDate').value=perfKstDay();loadPerformance().catch(()=>{});loadPerformanceIncidents().catch(()=>{});}
+function tab(t){if(t==='performance' && T){if(!$('perfDate').value)$('perfDate').value=perfKstDay();loadAppraisalCounts();loadPerformance().catch(()=>{});loadPerformanceIncidents().catch(()=>{});}
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
   document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id==='t_'+t));location.hash=t;}
 tab((location.hash||'#calls').slice(1).split('#')[0]||'calls');
@@ -561,6 +566,21 @@ function perfGraph(el, rows, kind){
     pts.map(([x,y],i)=>'<circle cx="'+x+'" cy="'+y+'" r="3" fill="#0f766e"><title>'+esc(rows[i].label)+' '+nums[i]+'건</title></circle>').join('');
   pieces+=rows.map((r,i)=>i%Math.max(1,Math.ceil(rows.length/8))===0?'<text x="'+pts[i][0]+'" y="200" font-size="12" text-anchor="middle" fill="currentColor">'+esc(r.label.slice(5))+'</text>':'').join('');
   $(el).innerHTML='<svg viewBox="0 0 800 220" role="img" aria-label="'+(kind==='bar'?'일별 성공 막대그래프':'일별 성공 추세선')+'" style="width:100%;min-width:440px">'+pieces+'</svg>';
+}
+async function loadAppraisalCounts(){
+  const target=$('appraisalCounts');
+  target.textContent='조회 중…';
+  try{
+    const data=await api('/api/admin/performance/appraisal-downloads');
+    const labels={total:'전체 누적',month:'이번 달',week:'이번 주',day:'오늘'};
+    target.innerHTML=Object.entries(labels).map(([key,label])=>{
+      const period=data.periods[key];
+      const count=period.count===null?'보고 없음':Number(period.count).toLocaleString('ko-KR')+'건';
+      const range=period.start&&period.start!==data.end?period.start+' ~ '+data.end:data.end;
+      return '<div class="card grow"><b>'+label+'</b><p><strong style="font-size:1.5rem">'+
+        count+'</strong></p><small class="mut">'+esc(key==='total'?'원장 기록 시작 ~ '+data.end:range)+'</small></div>';
+    }).join('');
+  }catch(_){ target.textContent='감정평가서 집계를 불러오지 못했습니다.'; }
 }
 async function loadPerformance(){
   const p=$('perfPeriod').value,d=$('perfDate').value||perfKstDay(),

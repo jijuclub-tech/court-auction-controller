@@ -177,6 +177,25 @@ def _where(q):
             args.append(q[key])
     return start, end, " WHERE " + " AND ".join(w), args
 
+def appraisal_downloads(con):
+    end = _today()
+    week = end - timedelta(days=end.weekday())
+    month = end.replace(day=1)
+    starts = {"total": None, "month": month, "week": week, "day": end}
+    row = con.execute("""
+        SELECT SUM(successes),
+               SUM(CASE WHEN work_date >= ? THEN successes END),
+               SUM(CASE WHEN work_date >= ? THEN successes END),
+               SUM(CASE WHEN work_date = ? THEN successes END)
+        FROM performance_daily
+        WHERE document_type = ? AND work_date <= ?
+    """, (month.isoformat(), week.isoformat(), end.isoformat(),
+          "감정평가서", end.isoformat())).fetchone()
+    return {"ok": True, "end": end.isoformat(), "periods": {
+        name: {"start": start.isoformat() if start else None, "count": count}
+        for (name, start), count in zip(starts.items(), row)
+    }}
+
 def summary(con, q):
     start, end, where, args = _where(q)
     sums = "COALESCE(SUM(successes),0) successes, COALESCE(SUM(failures),0) failures, " \
@@ -250,7 +269,8 @@ def route(h, method, path, q):
     if path not in {"/api/collector/performance", "/api/collector/incident",
                     "/api/admin/performance", "/api/admin/performance/close",
                     "/api/admin/performance/reconcile", "/api/admin/performance/question",
-                    "/api/admin/performance/incidents", "/api/admin/performance/questions"}:
+                    "/api/admin/performance/incidents", "/api/admin/performance/questions",
+                    "/api/admin/performance/appraisal-downloads"}:
         return False
     is_collector = path.startswith("/api/collector/")
     if is_collector:
@@ -274,6 +294,14 @@ def route(h, method, path, q):
         return True
     if not h._admin():
         h._json(403, {"ok": False, "error": "admin token"})
+        return True
+    if path == "/api/admin/performance/appraisal-downloads":
+        if method != "GET":
+            h._json(405, {"ok": False})
+            return True
+        with h.db_module() as con:
+            result = appraisal_downloads(con)
+        h._json(200, result)
         return True
     if method == "GET" and path in {"/api/admin/performance", "/api/admin/performance/incidents",
                                     "/api/admin/performance/questions"}:
