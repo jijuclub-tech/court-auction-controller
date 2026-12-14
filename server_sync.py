@@ -187,6 +187,11 @@ def _status(handler):
         pending=con.execute("SELECT COUNT(*) AS n FROM sync_outbox WHERE seq>?",(state["last_outbound_cursor"],)).fetchone()["n"]
         inbox=con.execute("SELECT COUNT(*) AS n FROM sync_inbox WHERE peer_id=?",(PEER_ID,)).fetchone()["n"]
         conflicts=con.execute("SELECT COUNT(*) AS n FROM sync_conflicts WHERE peer_id=?",(PEER_ID,)).fetchone()["n"]
+        manifest_row=con.execute("""SELECT payload_json,payload_sha256,received_at FROM sync_inbox
+          WHERE peer_id=? AND event_type='server_manifest' ORDER BY received_at DESC,rowid DESC LIMIT 1""",
+          (PEER_ID,)).fetchone()
+        server_manifest=json.loads(manifest_row["payload_json"]) if manifest_row else None
+        server_manifest_sha=manifest_row["payload_sha256"] if manifest_row else ""
         now=_now()
         in_age=now-state["last_inbound_at"] if state["last_inbound_at"] else None
         out_age=now-state["last_outbound_at"] if state["last_outbound_at"] else None
@@ -203,7 +208,8 @@ def _status(handler):
           "last_outbound_at":state["last_outbound_at"] or None,"outbound_age_seconds":out_age,
           "last_outbound_cursor":state["last_outbound_cursor"],"last_outbound_count":state["last_outbound_count"],
           "last_outbound_sha256":state["last_outbound_sha256"],"pending_outbox":pending,
-          "inbox_events":inbox,"conflicts":conflicts,"last_error":state["last_error"]})
+          "inbox_events":inbox,"conflicts":conflicts,"last_error":state["last_error"],
+          "server_manifest":server_manifest,"server_manifest_sha256":server_manifest_sha})
 
 
 def route(handler,method,path,query):
