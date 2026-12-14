@@ -11,6 +11,7 @@ COMMANDS = {
     "RESUME",
     "STOP_AT_CASE_BOUNDARY",
     "REPORT_NOW",
+    "NAS_RESCAN",
 }
 
 def init(con):
