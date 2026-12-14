@@ -447,7 +447,7 @@ class Handler(BaseHTTPRequestHandler):
         result = str(b.get("result") or "")[:24]
         file_name = str(b.get("file_name") or "")
         if file_name:
-            if len(file_name) > 160 or file_name in (".", "..") or "/" in file_name or "\\\\" in file_name:
+            if len(file_name) > 160 or file_name in (".", "..") or "/" in file_name or chr(92) in file_name:
                 raise ValueError("file_name must be a basename")
             if any(ord(ch) < 32 for ch in file_name):
                 raise ValueError("invalid file_name")
