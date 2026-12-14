@@ -25,6 +25,7 @@ def init(con):
       doc_type TEXT NOT NULL,
       doc_version TEXT NOT NULL,
       target_name TEXT,
+      route_network_group TEXT,
       priority INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'PENDING',
       assignee TEXT,
@@ -60,6 +61,10 @@ def init(con):
       cooldown_until INTEGER NOT NULL DEFAULT 0, last_429_at INTEGER NOT NULL DEFAULT 0,
       last_event_id TEXT NOT NULL DEFAULT '');
     """)
+    # Additive migration for databases created before same-IP retry pinning.
+    columns={r['name'] for r in con.execute('PRAGMA table_info(central_jobs)').fetchall()}
+    if 'route_network_group' not in columns:
+        con.execute('ALTER TABLE central_jobs ADD COLUMN route_network_group TEXT')
 
 def _job(row):
     return {k: row[k] for k in ('job_id','source_id','court_id','case_no','item_no','doc_type',
@@ -121,9 +126,12 @@ def set_network_group(con, b):
     return {'name':name,'network_group':group}
 
 def _release_group_jobs(con, group, now):
-    con.execute("""UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,updated_at=?
+    # Return unfinished leases to the same egress group after a 429. Never let
+    # another public IP take over the same provider work as a rate-limit bypass.
+    con.execute("""UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,
+      route_network_group=?,updated_at=?
       WHERE status IN ('LEASED','ACKED') AND assignee IN
-        (SELECT name FROM collector_networks WHERE network_group=?)""",(now,group))
+        (SELECT name FROM collector_networks WHERE network_group=?)""",(group,now,group))
 
 def rate_limit_429(con, name, b):
     event_id=str(b.get('event_id') or '')
@@ -158,13 +166,14 @@ def rate_limit_429(con, name, b):
           (group,count,until,now,event_id))
         con.execute('INSERT INTO central_job_events VALUES (?,?,?,?,?,?,?)',
                     (event_id,job['job_id'],name,job['lease_epoch'],'rate_limit_429',digest,now))
-        con.execute("""UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,updated_at=?
-          WHERE job_id=? AND status IN ('LEASED','ACKED')""",(now,job['job_id']))
+        con.execute("""UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,
+          route_network_group=?,updated_at=? WHERE job_id=? AND status IN ('LEASED','ACKED')""",
+          (group,now,job['job_id']))
         if handoff:
             _release_group_jobs(con,group,now)
         con.commit()
         return {'status':'RATE_LIMIT_WAIT','network_group':group,'consecutive_429':count,
-                'handoff_required':handoff,'cooldown_until':until or None,
+                'handoff_required':False,'same_group_resume':True,'cooldown_until':until or None,
                 'wait_seconds':1800 if handoff else 0,'job_status':'PENDING'}
     except Exception:
         con.rollback()
@@ -196,12 +205,10 @@ def claim(con, name):
                 con.commit()
                 return None
             job = con.execute("""SELECT * FROM central_jobs WHERE status='PENDING'
-                AND (target_name IS NULL OR target_name=? OR EXISTS(
-                  SELECT 1 FROM collector_networks tn
-                  JOIN collector_network_limits tl ON tl.network_group=tn.network_group
-                  WHERE tn.name=central_jobs.target_name AND tl.cooldown_until>?))
+                AND (target_name IS NULL OR target_name=?)
+                AND (route_network_group IS NULL OR route_network_group=?)
                 ORDER BY CASE WHEN target_name=? THEN 0 ELSE 1 END,
-                priority DESC,created_at ASC,job_id ASC LIMIT 1""",(name,now,name)).fetchone()
+                priority DESC,created_at ASC,job_id ASC LIMIT 1""",(name,group,name)).fetchone()
             if job:
                 con.execute("UPDATE central_jobs SET status='LEASED',assignee=?,lease_epoch=lease_epoch+1,lease_until=?,updated_at=? WHERE job_id=? AND status='PENDING'",
                             (name,now+LEASE_SECONDS,now,job['job_id']))
@@ -281,8 +288,8 @@ def reconcile(con, b):
         row = con.execute('SELECT * FROM central_jobs WHERE job_id=?',(job_id,)).fetchone()
         if not row or row['status'] not in ('REVIEW','FAILED'):
             raise ValueError('only REVIEW/FAILED jobs may be manually requeued')
-        con.execute("""UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,updated_at=? WHERE job_id=?""",
-                    (_clock(),job_id))
+        con.execute("""UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,
+          route_network_group=NULL,updated_at=? WHERE job_id=?""",(_clock(),job_id))
         con.commit()
         return {'job_id':job_id,'status':'PENDING'}
     except Exception:
