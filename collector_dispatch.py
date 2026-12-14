@@ -56,6 +56,9 @@ def init(con):
       FOREIGN KEY(job_id) REFERENCES central_jobs(job_id));
     CREATE TABLE IF NOT EXISTS collector_networks (
       name TEXT PRIMARY KEY, network_group TEXT NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS collector_pauses (
+      name TEXT PRIMARY KEY, paused_at INTEGER NOT NULL, error_code TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '');
     CREATE TABLE IF NOT EXISTS collector_network_limits (
       network_group TEXT PRIMARY KEY, consecutive_429 INTEGER NOT NULL DEFAULT 0,
       cooldown_until INTEGER NOT NULL DEFAULT 0, last_429_at INTEGER NOT NULL DEFAULT 0,
@@ -70,6 +73,64 @@ def _job(row):
     return {k: row[k] for k in ('job_id','source_id','court_id','case_no','item_no','doc_type',
                                 'doc_version','target_name','priority','status','assignee',
                                 'lease_epoch','lease_until')} if row else None
+
+WORKER_LOCAL_ERRORS = {'PROCESS_CRASH','BROWSER_CRASH','LOCAL_STORAGE_ERROR',
+                       'LOCAL_NETWORK_ERROR','UI_STALLED','OUT_OF_MEMORY',
+                       'PICO_DISCONNECTED','UNKNOWN_PC_ERROR'}
+
+def worker_error(con, name, b):
+    """Pause a broken PC; only a job proven not to have contacted its source may auto-fail over."""
+    event_id=str(b.get('event_id') or '')
+    error_code=str(b.get('error_code') or '').upper()
+    if not re.fullmatch(r'[A-Za-z0-9_.:-]{8,120}',event_id):
+        raise ValueError('stable event_id required')
+    if error_code not in WORKER_LOCAL_ERRORS:
+        raise ValueError('error_code must identify a local PC/collector failure; source blocks use rate-limit path')
+    if type(b.get('request_started')) is not bool:
+        raise ValueError('request_started boolean required for safe failover')
+    payload=json.dumps({'job_id':b.get('job_id'),'lease_epoch':b.get('lease_epoch'),
+                        'error_code':error_code,'request_started':b['request_started'],
+                        'detail':str(b.get('detail') or '')[:160]},sort_keys=True,separators=(',',':'))
+    digest=hashlib.sha256(payload.encode()).hexdigest()
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        old=con.execute('SELECT payload_sha256 FROM central_job_events WHERE event_id=?',(event_id,)).fetchone()
+        if old:
+            if not hmac.compare_digest(old['payload_sha256'],digest):
+                raise FileExistsError('same event_id with different content')
+            con.commit()
+            return {'status':'DUPLICATE_DELIVERY','event_id':event_id,'worker_paused':True}
+        job=_owned(con,name,b,('LEASED','ACKED'))
+        now=_clock()
+        con.execute('INSERT INTO central_job_events VALUES (?,?,?,?,?,?,?)',
+                    (event_id,job['job_id'],name,job['lease_epoch'],'worker_error',digest,now))
+        con.execute('INSERT INTO collector_pauses(name,paused_at,error_code,detail) VALUES(?,?,?,?) '
+                    'ON CONFLICT(name) DO UPDATE SET paused_at=excluded.paused_at,error_code=excluded.error_code,detail=excluded.detail',
+                    (name,now,error_code,str(b.get('detail') or '')[:160]))
+        # Unstarted queued jobs assigned to this PC can safely move to another PC.
+        con.execute("UPDATE central_jobs SET target_name=NULL,route_network_group=NULL,updated_at=? "
+                    "WHERE status='PENDING' AND target_name=?",(now,name))
+        if b['request_started']:
+            status='REVIEW'
+            con.execute("UPDATE central_jobs SET status='REVIEW',assignee=NULL,lease_until=0,updated_at=? WHERE job_id=?",
+                        (now,job['job_id']))
+        else:
+            status='PENDING'
+            con.execute("UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,target_name=NULL,route_network_group=NULL,updated_at=? WHERE job_id=?",
+                        (now,job['job_id']))
+        con.commit()
+        return {'status':status,'job_id':job['job_id'],'worker_paused':True,
+                'stop_worker':True,'reassigned':status=='PENDING',
+                'reason':'SOURCE_CONTACTED_RECONCILE_REQUIRED' if status=='REVIEW' else 'LOCAL_FAILURE_FAILOVER'}
+    except Exception:
+        con.rollback()
+        raise
+
+def resume_collector(con, name):
+    cur=con.execute('DELETE FROM collector_pauses WHERE name=?',(name,))
+    if not cur.rowcount:
+        raise ValueError('collector is not paused')
+    return {'name':name,'resumed':True}
 
 def _clock():
     return int(time.time())
@@ -332,8 +393,10 @@ def verify(con,b):
 
 def route(handler, method, path, query):
     if path not in ('/api/admin/jobs','/api/admin/jobs/reconcile','/api/admin/jobs/verify',
-                    '/api/admin/collectors/network','/api/collector/jobs/claim','/api/collector/jobs/ack',
-                    '/api/collector/jobs/report','/api/collector/jobs/rate-limit'):
+                    '/api/admin/collectors/network','/api/admin/collectors/resume',
+                    '/api/collector/jobs/claim','/api/collector/jobs/ack',
+                    '/api/collector/jobs/report','/api/collector/jobs/rate-limit',
+                    '/api/collector/jobs/worker-error'):
         return False
     if path.startswith('/api/admin/'):
         if not handler._admin():
@@ -371,10 +434,18 @@ def route(handler, method, path, query):
         elif path == '/api/admin/collectors/network' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,**set_network_group(con,handler._body())}
+        elif path == '/api/admin/collectors/resume' and method == 'POST':
+            with handler.db_module() as con:
+                out = {'ok':True,**resume_collector(con,str(handler._body().get('name') or '').strip())}
         elif path == '/api/collector/jobs/claim' and method == 'POST':
             with handler.db_module() as con:
-                job=claim(con,name)
-                out={'ok':True,'job':job}
+                paused=con.execute('SELECT error_code,paused_at FROM collector_pauses WHERE name=?',(name,)).fetchone()
+                if paused:
+                    out={'ok':True,'job':None,'reason':'COLLECTOR_PAUSED','stop_worker':True,
+                         'error_code':paused['error_code'],'paused_at':paused['paused_at']}
+                else:
+                    job=claim(con,name)
+                    out={'ok':True,'job':job}
                 if job is None:
                     group=_network_group(con,name)
                     state=_cooldown(con,group)
@@ -399,6 +470,9 @@ def route(handler, method, path, query):
         elif path == '/api/collector/jobs/rate-limit' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,**rate_limit_429(con,name,body)}
+        elif path == '/api/collector/jobs/worker-error' and method == 'POST':
+            with handler.db_module() as con:
+                out = {'ok':True,**worker_error(con,name,body)}
         else:
             handler._json(405,{'ok':False,'error':'method not allowed'})
             return True
