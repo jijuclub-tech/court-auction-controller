@@ -138,6 +138,9 @@ td,th{padding:10px 8px}
  <div class="card"><h2>수집기</h2>
  <p class="mut">처음 접속한 수집기는 '등록 대기'로 나옵니다. 승인해야 지시·갱신·호출을 주고받습니다. 상태는 수집기가 단계 사이마다 보내는 보고입니다.</p>
  <div id="cols"></div></div>
+ <div class="card"><h3>최근 수집기 상태 · 파일 · 오류 보고</h3>
+ <p class="mut">수집기가 새 보고기를 연동한 뒤 올라오는 기록입니다. 오류 자동복구가 끝나고 수집기가 정지한 경우에만 글록 검토 대기열로 전달됩니다.</p>
+ <table id="collectorEvents"></table></div>
  <div class="card"><h3>수집기 미리 등록</h3>
  <div class="row"><input id="newname" placeholder="수집기 이름" class="grow">
  <select id="newtype"><option value="control">관제형</option><option value="supply">보급형</option></select>
@@ -296,7 +299,7 @@ async function load(first){
     W = {sites: clone(S.sites || d.sites || []), routes: clone(S.routes || d.routes || []), ladder: clone(S.ladder || d.ladder || {levels:{}})};
     drawSites(); drawRouteSites(); drawRoutes(); drawLadder();
   }
-  drawCalls(); drawCollectors(); drawOrders(); drawPrograms(); drawLogs(); drawLearning(); drawAssistants();
+  drawCalls(); drawCollectors(); drawCollectorEvents(); drawOrders(); drawPrograms(); drawLogs(); drawLearning(); drawAssistants();
 }
 
 /* ---------- calls ---------- */
@@ -525,6 +528,20 @@ async function bookAct(site_id, version, action){
   const b = {site_id, version, action}; if (action==='trial') { const e=$('lc_'+site_id+'#'+version); b.collector = e && e.value; if(!b.collector) return toast('승인된 수집기가 없습니다.'); }
   await api('/api/admin/learning/book', b); toast('처리했습니다.'); load(); }
 
+function drawCollectorEvents(){
+ const rows=S.collector_events||[];
+ const labels={status:'상태',file_transfer:'파일 전송',error:'오류',version:'버전'};
+ $('collectorEvents').innerHTML='<tr><th>시각</th><th>수집기</th><th>종류</th><th>상태/판</th><th>사건/파일</th><th>결과</th><th>오류/상세</th></tr>'+
+  (rows.length?rows.map(e=>{
+   const item=[e.court_id,e.case_no,e.file_name].filter(Boolean).join(' · ');
+   const fileHash=e.sha256?'<div class="mut">'+esc(e.sha256.slice(0,16))+'… · '+esc(e.size_bytes||0)+'B</div>':'';
+   const grok=e.needs_grok?'<span class="pill wait">글록 검토 대기</span>':'';
+   return '<tr><td>'+esc(ago(e.at))+'</td><td>'+esc(e.name)+'</td><td>'+esc(labels[e.kind]||e.kind)+'</td>'+
+    '<td>'+esc(e.state||'-')+' · '+esc(e.version||'-')+'</td><td>'+esc(item||'-')+fileHash+'</td>'+
+    '<td>'+esc(e.result||'-')+'</td><td>'+esc(e.error_code||'')+' '+esc(e.error_summary||'')+' '+grok+'</td></tr>';
+  }).join(''):'<tr><td colspan="7" class="mut">아직 수집기 이벤트 보고가 없습니다. 수집기에서 이벤트 전송을 지원해야 표시됩니다.</td></tr>');
+}
+ 
 /* ---------- orders / updates / logs ---------- */
 function drawOrders(){ $('orders').innerHTML = '<tr><th>때</th><th>수집기</th><th>상태</th><th>내용</th></tr>' + S.instructions.map(o=>{let b={};try{b=JSON.parse(o.body)}catch(e){}
   return `<tr><td>${esc(ago(o.created_at))}</td><td>${esc(o.name)}</td><td>${o.status==='pending'?'대기':'보냄'}</td><td>${esc(b.task_type||'')} ${esc((b.cases||[]).length)}건</td></tr>`}).join(''); }
