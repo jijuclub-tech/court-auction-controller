@@ -564,21 +564,21 @@ async function loadAuctionCoverage(){
  const r=await api('/api/admin/auction/coverage'+q);
  const providerNames={jiji_auction:'지지옥션',auctionone:'옥션원',doin:'두인경매',myauction:'마이옥션',yoittang:'요이땅',court_official:'법원'};
  $('covMessage').textContent=r.range.start+' ~ '+r.range.end+' · 법원/기일 '+r.summary.length+'곳 · 예정 물건 '+r.items.length+'건';
- $('covSummary').innerHTML='<tr><th>매각기일</th><th>법원</th><th>일정 수집</th><th>예정</th><th>확인</th><th>누락</th><th>감정평가서</th><th>등기부</th><th>업체별 수신</th><th>마지막 확인</th></tr>'+
+ $('covSummary').innerHTML='<tr><th>매각기일</th><th>법원</th><th>일정 수집</th><th>예정</th><th>확인</th><th>누락</th><th>감정평가서</th><th>등기부</th><th>중복</th><th>충돌</th><th>업체별 수신</th><th>마지막 확인</th></tr>'+
   (r.summary.length?r.summary.map(x=>{
    const cls=x.schedule_status==='COMPLETE'?'ok':(x.schedule_status==='CONFLICT'?'bad':'wait');
    const providers=Object.entries(x.provider_counts||{}).map(([k,v])=>esc(providerNames[k]||k)+' '+esc(v)).join(' · ')||'-';
    return '<tr><td>'+esc(x.sale_date)+'</td><td>'+esc(x.court_code)+'</td><td><span class="pill '+cls+'">'+esc(x.schedule_status)+'</span></td>'+
     '<td>'+esc(x.expected_count)+'</td><td>'+esc(x.received_count)+'</td><td>'+esc(x.missing_from_scan)+'</td>'+
     '<td>'+esc(x.missing_appraisal)+'</td><td>'+esc(x.missing_registry)+'</td><td>'+providers+'</td><td>'+esc(ago(x.last_scan_at))+'</td></tr>';
-  }).join(''):'<tr><td colspan="10" class="mut">공식 일정 보고가 없습니다. 아직 수집하지 않은 상태와 일정이 0건인 상태를 구분해 확인해야 합니다.</td></tr>');
+  }).join(''):'<tr><td colspan="12" class="mut">공식 일정 보고가 없습니다. 아직 수집하지 않은 상태와 일정이 0건인 상태를 구분해 확인해야 합니다.</td></tr>');
  $('covItems').innerHTML='<tr><th>기일</th><th>법원</th><th>사건번호</th><th>물건</th><th>물건/주소</th><th>감정평가서</th><th>등기부</th><th>다음 수집</th><th>업체 증거</th></tr>'+
   (r.items.length?r.items.map(x=>{
-   const receipts=(x.receipts||[]).map(d=>(providerNames[d.source_id]||d.source_id)+':'+d.doc_type+(d.result==='duplicate'?'(중복)':'')).join(' · ')||'-';
+   const receipts=(x.receipts||[]).map(d=>(providerNames[d.source_id]||d.source_id)+':'+d.doc_type+(d.result==='duplicate'?'(중복)':(d.result==='conflict'?'(충돌)':''))).join(' · ')||'-';
    return '<tr><td>'+esc(x.sale_date)+'</td><td>'+esc(x.court_code)+'</td><td>'+esc(x.case_no)+'</td><td>'+esc(x.item_no)+'</td>'+
     '<td>'+esc(x.title||x.address||'-')+'</td><td>'+(x.appraisal_received?'<span class="pill ok">수신</span>':'<span class="pill wait">미수신</span>')+'</td>'+
     '<td>'+(x.registry_received?'<span class="pill ok">수신</span>':'<span class="pill wait">미수신</span>')+'</td>'+
-    '<td>'+esc(x.next_document||'완료')+'</td><td>'+receipts+'</td></tr>';
+    '<td>'+esc(({appraisal:'감정평가서',registry:'등기부등본'})[x.next_document]||'완료')+'</td><td>'+receipts+'</td></tr>';
   }).join(''):'<tr><td colspan="9" class="mut">예정 물건이 없거나 아직 공식 일정 보고가 없습니다.</td></tr>');
  $('covUnmatched').innerHTML='<tr><th>기일</th><th>법원</th><th>사건번호</th><th>물건</th><th>출처</th><th>자료</th><th>결과</th></tr>'+
   ((r.unmatched_receipts||[]).length?r.unmatched_receipts.map(x=>'<tr><td>'+esc(x.sale_date)+'</td><td>'+esc(x.court_code)+'</td><td>'+esc(x.case_no)+'</td><td>'+esc(x.item_no)+'</td>'+
