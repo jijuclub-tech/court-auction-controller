@@ -163,7 +163,7 @@ td,th{padding:10px 8px}
 
 <section id="t_jobs">
  <div class="card"><h2>경매 작업 큐 · PC 장애 재분배</h2>
- <p class="mut">같은 공인 IP의 수집기는 한 번에 한 대만 작업합니다. 429가 보고되면 같은 출처의 대기 작업을 해당 IP 묶음에 고정합니다. 두 번 연속 보고되면 해당 묶음을 30분 쉬게 하고 같은 묶음의 미완료 작업을 대기열에 보류합니다. 보류된 작업은 원래 IP 묶음에 고정되어 쿨다운 뒤 같은 묶음만 재개할 수 있습니다. 같은 출처 요청을 다른 IP로 넘기지 않습니다. 장비마다 실제 공인 IP가 같은 경우 같은 묶음 이름을 지정하십시오.</p>
+ <p class="mut">같은 공인 IP의 수집기는 한 번에 한 대만 작업합니다. 429가 보고되면 같은 출처의 대기 작업을 해당 IP 묶음에 고정합니다. 두 번 연속 보고되면 해당 묶음을 30분 쉬게 하고 같은 묶음의 미완료 작업을 대기열에 보류합니다. 보류된 작업은 원래 IP 묶음에 고정되어 쿨다운 뒤 같은 묶음만 재개할 수 있습니다. PC 자체 오류로 멈춘 수집기는 경매 작업을 중단하고 다른 정상 PC에 재분배합니다. 멈춘 PC는 OTHER_INFO 작업을 요청할 수 있으며 READY 점검 3회 후 경매 큐에 복귀합니다. 429·403·IP 차단은 해당 출처의 대기 규칙을 따릅니다. 같은 공인 IP의 수집기는 한 번에 한 대만 작업하도록 실제 IP별 묶음 이름을 지정하십시오.</p>
  <div class="row"><input id="netCollector" placeholder="등록된 수집기 이름"><input id="netGroup" placeholder="공인 IP 묶음 이름 (예: WAN-1)"><button class="go" onclick="saveNetworkGroup()">IP 묶음 저장</button><button onclick="loadDispatchJobs()">새로고침</button></div>
  <h3>수집기 IP 묶음 · 429 대기</h3><table id="dispatchNetworks"></table>
  <h3>경매 작업이 멈춘 PC · 복구 확인</h3>
