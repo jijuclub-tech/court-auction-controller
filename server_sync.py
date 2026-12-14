@@ -192,6 +192,12 @@ def _status(handler):
           (PEER_ID,)).fetchone()
         server_manifest=json.loads(manifest_row["payload_json"]) if manifest_row else None
         server_manifest_sha=manifest_row["payload_sha256"] if manifest_row else ""
+        inbound_rows=con.execute("""SELECT event_id,event_type,entity_key,payload_json,
+          payload_sha256,received_at FROM sync_inbox WHERE peer_id=? AND origin_id='main-server'
+          ORDER BY received_at DESC,rowid DESC LIMIT 100""",(PEER_ID,)).fetchall()
+        server_events=[{"event_id":r["event_id"],"event_type":r["event_type"],
+          "entity_key":r["entity_key"],"payload":json.loads(r["payload_json"]),
+          "payload_sha256":r["payload_sha256"],"received_at":r["received_at"]} for r in inbound_rows]
         now=_now()
         in_age=now-state["last_inbound_at"] if state["last_inbound_at"] else None
         out_age=now-state["last_outbound_at"] if state["last_outbound_at"] else None
@@ -209,7 +215,8 @@ def _status(handler):
           "last_outbound_cursor":state["last_outbound_cursor"],"last_outbound_count":state["last_outbound_count"],
           "last_outbound_sha256":state["last_outbound_sha256"],"pending_outbox":pending,
           "inbox_events":inbox,"conflicts":conflicts,"last_error":state["last_error"],
-          "server_manifest":server_manifest,"server_manifest_sha256":server_manifest_sha})
+          "server_manifest":server_manifest,"server_manifest_sha256":server_manifest_sha,
+          "server_events":server_events})
 
 
 def route(handler,method,path,query):
