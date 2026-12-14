@@ -1,5 +1,5 @@
 """Opt-in administrator Web Push; generic payload, no AI calls."""
-import base64, json, os, sqlite3, threading, time
+import base64, json, os, sqlite3, threading, time, logging
 from urllib.parse import urlsplit
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS push_subscriptions(endpoint TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -28,16 +28,26 @@ def valid_key(value, size):
         return isinstance(value,str) and len(base64.urlsafe_b64decode(value+"="*(-len(value)%4)))==size
     except (ValueError, TypeError): return False
 def route(handler, method, path, db):
-    if path not in ("/api/admin/push/config","/api/admin/push/subscribe","/api/admin/push/unsubscribe","/api/admin/push/test"): return False
+    if path not in ("/api/admin/push/config","/api/admin/push/subscribe","/api/admin/push/unsubscribe","/api/admin/push/test","/api/admin/push/status"): return False
     if not handler._admin():
         handler._json(403,{"ok":False}); return True
     if method=="GET" and path.endswith("/config"):
         handler._json(200,{"ok":True,"enabled":ready(),"public_key":config()[0] if ready() else ""}); return True
+    if method=="GET" and path.endswith("/status"):
+        with db() as con:
+            ensure(con)
+            counts=dict(con.execute("SELECT state,COUNT(*) FROM push_deliveries GROUP BY state").fetchall())
+            handler._json(200,{"ok":True,"enabled":ready(),"subscriptions":con.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0],"deliveries":counts})
+        return True
     if method!="POST":
         handler._json(405,{"ok":False}); return True
     b=handler._body()
     if path.endswith("/test"):
         if not ready(): handler._json(503,{"ok":False,"error":"push not configured"}); return True
+        with db() as con:
+            ensure(con)
+            if not con.execute("SELECT 1 FROM push_subscriptions LIMIT 1").fetchone():
+                handler._json(409,{"ok":False,"error":"no registered device"}); return True
         event="test-"+str(time.time_ns())
         enqueue(db,event)
         handler._json(202,{"ok":True,"event":event,"status":"queued"}); return True
@@ -48,6 +58,7 @@ def route(handler, method, path, db):
         ensure(con)
         if path.endswith("/unsubscribe"):
             con.execute("DELETE FROM push_subscriptions WHERE endpoint=?",(ep,))
+            con.execute("UPDATE push_deliveries SET state='cancelled' WHERE endpoint=? AND state='queued'",(ep,))
         else:
             keys=b.get("keys") or {}
             if not ready() or not isinstance(keys,dict) or not valid_key(keys.get("p256dh"),65) or not valid_key(keys.get("auth"),16):
@@ -78,8 +89,8 @@ def deliver_once(db):
         except WebPushException as e:
             if getattr(e.response,"status_code",None) in (404,410):
                 with db() as con: con.execute("DELETE FROM push_subscriptions WHERE endpoint=?",(ep,))
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.warning("push delivery failed: %s",type(exc).__name__)
         with db() as con:
             con.execute("UPDATE push_deliveries SET state=? WHERE event_id=? AND endpoint=?",(state,event,ep))
     with db() as con:
@@ -87,5 +98,5 @@ def deliver_once(db):
 def loop(db):
     while True:
         try: deliver_once(db)
-        except Exception: pass
+        except Exception as exc: logging.warning("push worker error: %s",type(exc).__name__)
         time.sleep(10)
