@@ -166,6 +166,7 @@ td,th{padding:10px 8px}
  <div class="card"><h2>수집기 → NAS 전송 총괄</h2>
  <p class="mut">관제기가 수집기별 NAS 저장 정책을 배포하고, 파일별 보고·SHA-256 검증·중복을 집계합니다. 수집기는 이 정책을 PC에 보관해 관제기 연결이 끊겨도 전송을 계속하고, 연결 복구 뒤 전송 원장을 다시 보냅니다. 화면의 '보고됨'은 관제기에서 NAS 파일을 직접 검증하지 못한 상태입니다.</p>
  <div class="row"><label>수집기 <select id="nasCollector" onchange="showNasPolicy()"></select></label>
+ <label class="grow">PC 원본 폴더 <input id="nasLocalSource" class="grow" value="C:\BIDGUARD\collector2_out\jiji_deungi\"></label>
  <label class="grow">Windows NAS 저장 경로 <input id="nasWindowsTarget" class="grow" value="Z:\HDD1\BIDGUARD\collector2_out\jiji_deungi\"></label></div>
  <div class="row"><label class="grow">관제기 검증용 NAS 상대 경로 <input id="nasRelativeRoot" class="grow" value="collector2_out/jiji_deungi"></label>
  <button class="go" onclick="saveNasPolicy()">정책 저장·배포</button>
@@ -651,9 +652,9 @@ async function loadNasTransfer(){
   '<span class="pill">전송 대기 '+esc(totals.WAITING||0)+'건</span>'+
   '<span class="pill">중복 해시 그룹 '+esc(r.duplicate_hash_groups||0)+'</span>'+
   '<span class="mut">원본은 삭제하지 않는 정책 · 60초마다 점검</span>';
- $('nasPolicies').innerHTML='<tr><th>수집기</th><th>정책</th><th>Windows 목적지</th><th>검증 경로</th><th>확인 간격</th><th>관제기 정책 배포 시각</th></tr>'+
-  ((r.policies||[]).length?r.policies.map(p=>'<tr><td>'+esc(p.collector)+'</td><td>'+esc(p.mode)+'</td><td>'+esc(p.windows_target)+'</td><td>'+esc(p.nas_relative_root)+'</td><td>'+esc(p.check_interval_seconds)+'초</td><td>'+esc(new Date(p.updated_at*1000).toLocaleString())+'</td></tr>').join(''):
-   '<tr><td colspan="6" class="mut">저장된 NAS 정책이 없습니다. 수집기를 선택하고 정책을 저장하십시오.</td></tr>');
+ $('nasPolicies').innerHTML='<tr><th>수집기</th><th>정책</th><th>PC 원본</th><th>Windows 목적지</th><th>검증 경로</th><th>확인 간격</th><th>관제기 정책 배포 시각</th></tr>'+
+  ((r.policies||[]).length?r.policies.map(p=>'<tr><td>'+esc(p.collector)+'</td><td>'+esc(p.mode)+'</td><td>'+esc(p.local_source_root)+'</td><td>'+esc(p.windows_target)+'</td><td>'+esc(p.nas_relative_root)+'</td><td>'+esc(p.check_interval_seconds)+'초</td><td>'+esc(new Date(p.updated_at*1000).toLocaleString())+'</td></tr>').join(''):
+   '<tr><td colspan="7" class="mut">저장된 NAS 정책이 없습니다. 수집기를 선택하고 정책을 저장하십시오.</td></tr>');
  const rows=r.receipts||[];
  $('nasReceipts').innerHTML='<tr><th>보고 시각</th><th>수집기</th><th>사건·물건</th><th>문서</th><th>NAS 경로</th><th>크기</th><th>SHA-256</th><th>상태</th><th>메모</th></tr>'+
   (rows.length?rows.map(x=>'<tr><td>'+esc(new Date(x.reported_at*1000).toLocaleString())+'</td><td>'+esc(x.collector)+'</td>'+
@@ -665,16 +666,16 @@ async function loadNasTransfer(){
 function showNasPolicy(r){
  const policies=r&&r.policies?r.policies:NP;
  const p=policies.find(x=>x.collector===$('nasCollector').value);
- if(p){$('nasWindowsTarget').value=p.windows_target;$('nasRelativeRoot').value=p.nas_relative_root;
+ if(p){$('nasLocalSource').value=p.local_source_root;$('nasWindowsTarget').value=p.windows_target;$('nasRelativeRoot').value=p.nas_relative_root;
   $('nasPolicyHint').textContent='저장됨: '+p.collector+' · 60초 검사 · 관제기 연결 중단 시 로컬 대기열 사용 · 원본 보존 · .part 복사 후 SHA-256 확인';}
- else{const n=$('nasCollector').value;if(/(^|[^0-9])2([^0-9]|$)|2호|collector[-_ ]?2/i.test(n)){ $('nasWindowsTarget').value='Z:\\HDD1\\BIDGUARD\\collector2_out\\jiji_deungi\\'; $('nasRelativeRoot').value='collector2_out/jiji_deungi'; }else{$('nasWindowsTarget').value='';$('nasRelativeRoot').value='';} $('nasPolicyHint').textContent='아직 정책이 없습니다. 선택한 PC의 실제 NAS 목적지를 확인한 뒤 저장하십시오.';}
+ else{const n=$('nasCollector').value;if(/(^|[^0-9])2([^0-9]|$)|2호|collector[-_ ]?2/i.test(n)){ $('nasLocalSource').value='C:\\\\BIDGUARD\\\\collector2_out\\\\jiji_deungi\\\\'; $('nasWindowsTarget').value='Z:\\\\HDD1\\\\BIDGUARD\\\\collector2_out\\\\jiji_deungi\\\\'; $('nasRelativeRoot').value='collector2_out/jiji_deungi'; }else{$('nasLocalSource').value='';$('nasWindowsTarget').value='';$('nasRelativeRoot').value='';} $('nasPolicyHint').textContent='아직 정책이 없습니다. 선택한 PC의 실제 NAS 목적지를 확인한 뒤 저장하십시오.';}
 }
 async function saveNasPolicy(){
  const collector=$('nasCollector').value;
  if(!collector)return toast('승인된 수집기를 먼저 선택하십시오.');
- const windows_target=$('nasWindowsTarget').value.trim(),nas_relative_root=$('nasRelativeRoot').value.trim();
- if(!windows_target||!nas_relative_root)return toast('NAS 목적지와 상대 경로가 필요합니다.');
- await api('/api/admin/nas-transfer',{collector,windows_target,nas_relative_root,mode:'NAS_DIRECT_WITH_LOCAL_SPOOL'});
+ const local_source_root=$('nasLocalSource').value.trim(),windows_target=$('nasWindowsTarget').value.trim(),nas_relative_root=$('nasRelativeRoot').value.trim();
+ if(!local_source_root||!windows_target||!nas_relative_root)return toast('PC 원본 경로, NAS 목적지, NAS 상대 경로가 필요합니다.');
+ await api('/api/admin/nas-transfer',{collector,local_source_root,windows_target,nas_relative_root,mode:'NAS_DIRECT_WITH_LOCAL_SPOOL'});
  toast('관제기 NAS 정책을 저장했습니다. 수집기는 다음 업데이트 때 받습니다.');
  await loadNasTransfer();
 }
