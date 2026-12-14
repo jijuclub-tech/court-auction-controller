@@ -126,7 +126,10 @@ def _verify_nas(root, rel, sha, size):
     if not root or not root_path.is_mount():
         return False, "NAS_NOT_MOUNTED"
     base = root_path.resolve(strict=True)
-    candidate = (base / rel).resolve(strict=True)
+    try:
+        candidate = (base / rel).resolve(strict=True)
+    except FileNotFoundError:
+        return False, "NAS_FILE_NOT_FOUND"
     if base not in candidate.parents or not candidate.is_file():
         return False, "NAS_FILE_NOT_FOUND_OR_OUTSIDE_ROOT"
     h = hashlib.sha256()
