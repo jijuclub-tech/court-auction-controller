@@ -106,6 +106,7 @@ python3 controller.py --host 0.0.0.0 --port 8770
 새로 더한 주소:
 - `GET /api/health` — 수집기가 수집 사이사이 점검
 - `POST /api/collector/heartbeat` — 수집기 현재 상태(경로·단계)
+- `POST /api/collector/event` — 상태·버전·파일 전송·오류 이벤트(장치별 토큰, 이벤트 ID 멱등 처리)
 - `GET /api/collector/updates?name=&rev=` — 메뉴(자주가는 사이트/기타 사이트)·정해진 경로·AI 단계 설정·승인된 새 프로그램
 - `GET /api/collector/update_file/<파일>` — 승인된 프로그램 꾸러미 (수집기는 SHA-256 확인 후 받아 두기만, 설치는 관리인)
 - `POST /api/ladder/ask`, `GET /api/ladder/ask/<id>` — 3단계 관제기 질문
