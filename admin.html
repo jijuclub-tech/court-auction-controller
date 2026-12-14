@@ -139,7 +139,7 @@ td,th{padding:10px 8px}
 
 <section id="t_collectors">
  <div class="card"><h2>수집기</h2>
- <p class="mut">처음 접속한 수집기는 '등록 대기'로 나옵니다. 승인해야 지시·갱신·호출을 주고받습니다. 상태는 수집기가 단계 사이마다 보내는 보고입니다.</p>
+ <p class="mut">현재 사건·단계·성공/실패·대기 큐·최근 로그를 표시합니다. 멈춤·종료 명령은 사건 경계에서 처리하며, 수집기가 업데이트를 확인해야 전달됩니다.</p>
  <div id="cols"></div></div>
  <div class="card"><h3>최근 수집기 상태 · 파일 · 오류 보고</h3>
  <p class="mut">수집기가 새 보고기를 연동한 뒤 올라오는 기록입니다. 오류 자동복구가 끝나고 수집기가 정지한 경우에만 글록 검토 대기열로 전달됩니다.</p>
@@ -400,23 +400,55 @@ async function answer(id, b){ await api('/api/admin/answer/'+id, b); toast('답�
 function drawCollectors(){
   $('cols').innerHTML = S.collectors.length ? S.collectors.map(c => {
     let st = {}; try { st = JSON.parse(c.last_state || '{}'); } catch(e) {}
-    const fresh = c.last_seen && (Date.now()-Date.parse(c.last_seen)) < 10*60*1000;
-    const pill = c.status==='approved' ? (fresh?'<span class="pill ok">연결됨</span>':'<span class="pill">조용함</span>')
+    const ageMs = c.last_seen ? Date.now()-Date.parse(c.last_seen) : Infinity;
+    const fresh = ageMs < 10*60*1000;
+    const pill = c.status==='approved' ? (fresh?'<span class="pill ok">연결됨</span>':'<span class="pill bad">보고 지연</span>')
                : c.status==='pending' ? '<span class="pill wait">등록 대기</span>' : '<span class="pill bad">차단</span>';
-    return `<div class="card"><div class="row"><b>${esc(c.name)}</b> ${pill}<span class="pill">${c.type==='supply'?'보급형':'관제형'}</span>
-     <span class="mut">마지막 ${esc(ago(c.last_seen))} · ${esc(c.version||'')}</span></div>
-     <div class="mut">지금: ${esc(({running:'수집 중',idle:'대기'})[st.state]||st.state||'-')} ${st.route?'· 경로 '+esc(st.route):''} ${st.step?'· '+esc(st.step)+'/'+esc(st.steps||'?')+'단계':''}
-      ${st.ladder_level?'· AI '+esc(st.ladder_level)+'단계':''} ${st.controller_rev!==undefined?'· 받은 판 '+esc(st.controller_rev):''}</div>
-     <div class="row">${c.status!=='approved'?`<button class="go sm" data-n="${esc(c.name)}" onclick="setCol(this.dataset.n,'approved')">승인</button>`:`<button class="sm" data-n="${esc(c.name)}" onclick="setCol(this.dataset.n,'blocked')">차단</button>`}
-      <button class="sm" data-n="${esc(c.name)}" onclick="setToken(this.dataset.n)">수집기 토큰 정하기</button></div></div>`;
+    const currentCase=st.current_case||st.case_no||'-';
+    const okCount=st.success_count??st.successes??st.today_success??'-';
+    const failCount=st.failure_count??st.failures??st.today_failure??'-';
+    const queueCount=st.queue_count??st.queue_remaining??st.pending_count??'-';
+    let logs=Array.isArray(st.recent_logs)?st.recent_logs:(Array.isArray(st.logs)?st.logs:[]);
+    logs=logs.slice(-5);
+    const recent=(S.collector_commands||[]).filter(x=>x.collector===c.name).slice(0,2);
+    const recentCommand=recent.length?recent.map(x=>esc(x.command)+' · '+esc(x.status)+' · '+esc(ago(new Date(x.requested_at*1000).toISOString()))).join('<br>'):'명령 기록 없음';
+    const buttons=c.status==='approved'
+      ? '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\\'PAUSE_AT_CASE_BOUNDARY\\')">멈춤(사건 후)</button>'+
+        '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\\'RESUME\\')">재개</button>'+
+        '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\\'STOP_AT_CASE_BOUNDARY\\')">종료(사건 후)</button>'+
+        '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\\'REPORT_NOW\\')">즉시 보고</button>'
+      : '';
+    const approval=c.status!=='approved'
+      ? '<button class="go sm" data-n="'+esc(c.name)+'" onclick="setCol(this.dataset.n,\\'approved\\')">승인</button>'
+      : '<button class="sm" data-n="'+esc(c.name)+'" onclick="setCol(this.dataset.n,\\'blocked\\')">차단</button>';
+    return '<div class="card"><div class="row"><b>'+esc(c.name)+'</b> '+pill+
+      '<span class="pill">'+(c.type==='supply'?'보급형':'관제형')+'</span>'+
+      '<span class="mut">마지막 '+esc(ago(c.last_seen))+' · '+esc(c.version||'')+'</span></div>'+
+      '<div class="mut">상태: '+esc(({running:'수집 중',idle:'대기',waiting:'대기 중',stopped:'정지'})[st.state]||st.state||'-')+
+      ' · 현재 사건 '+esc(currentCase)+' · 단계 '+esc(st.step||'-')+'/'+esc(st.steps||'-')+
+      ' · 성공 '+esc(okCount)+' · 실패 '+esc(failCount)+' · 남은 큐 '+esc(queueCount)+
+      (st.route?' · 경로 '+esc(st.route):'')+
+      (st.controller_rev!==undefined?' · 받은 판 '+esc(st.controller_rev):'')+'</div>'+
+      (logs.length?'<div class="mut">최근 로그<br>'+logs.map(x=>'<div>'+esc(typeof x==='string'?x:JSON.stringify(x))+'</div>').join('')+'</div>':'')+
+      '<div class="mut">최근 제어: '+recentCommand+'</div>'+
+      '<div class="row">'+approval+
+      '<button class="sm" data-n="'+esc(c.name)+'" onclick="setToken(this.dataset.n)">수집기 토큰 정하기</button>'+buttons+'</div></div>';
   }).join('') : '<p class="mut">아직 접속한 수집기가 없습니다.</p>';
   const names = S.collectors.filter(c=>c.status==='approved').map(c=>c.name);
-  const sel = $('oname'), cur = sel.value; sel.innerHTML = names.map(n=>`<option>${esc(n)}</option>`).join(''); if (names.includes(cur)) sel.value = cur;
+  const sel = $('oname'), cur = sel.value; sel.innerHTML = names.map(n=>'<option>'+esc(n)+'</option>').join(''); if (names.includes(cur)) sel.value = cur;
 }
 async function setCol(name, status){ await api('/api/admin/collector', {name, status}); load(); }
 async function addCollector(){ const n=$('newname').value.trim(); if(!n)return; await api('/api/admin/collector', {name:n, status:'approved', type:$('newtype').value}); $('newname').value=''; load(); }
 async function setToken(name){ const t = prompt(name+' 수집기 토큰 (수집기 관제형 탭에 같은 값을 넣어야 연결됩니다. 비우면 토큰 없이):'); if (t===null) return;
   await api('/api/admin/collector', {name, status:'approved', token:t}); toast('토큰을 정했습니다.'); }
+async function sendCollectorCommand(name,command){
+ const words={PAUSE_AT_CASE_BOUNDARY:'현재 사건이 끝난 뒤 새 경매 작업을 멈춥니다.',RESUME:'관제기 경매 작업 배정을 다시 허용합니다.',STOP_AT_CASE_BOUNDARY:'현재 사건이 끝난 뒤 수집기를 종료합니다.',REPORT_NOW:'현재 진행 상태를 즉시 보고하도록 요청합니다.'};
+ if(!confirm(name+' 수집기에 명령을 보냅니다.\\n'+words[command]))return;
+ const reason=prompt('명령 사유(선택)','관리자 제어')||'';
+ await api('/api/admin/collector/control',{name,command,reason});
+ toast('명령을 대기열에 넣었습니다. 수집기 연결 뒤 확인됩니다.');
+ await load();
+}
 
 /* ---------- sites ---------- */
 function drawSites(){
