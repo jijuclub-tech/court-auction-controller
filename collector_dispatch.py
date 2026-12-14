@@ -80,7 +80,7 @@ def _job(row):
 
 WORKER_LOCAL_ERRORS = {'PROCESS_CRASH','BROWSER_CRASH','LOCAL_STORAGE_ERROR',
                        'LOCAL_NETWORK_ERROR','UI_STALLED','OUT_OF_MEMORY',
-                       'PICO_DISCONNECTED','UNKNOWN_PC_ERROR'}
+                       'PICO_DISCONNECTED','UNKNOWN_LOCAL_PC_ERROR'}
 
 def worker_error(con, name, b):
     """Pause a broken PC; only a job proven not to have contacted its source may auto-fail over."""
@@ -91,7 +91,7 @@ def worker_error(con, name, b):
     if error_code not in WORKER_LOCAL_ERRORS:
         raise ValueError('error_code must identify a local PC/collector failure; source blocks use rate-limit path')
     if type(b.get('request_started')) is not bool:
-        raise ValueError('request_started boolean required for safe failover')
+        raise ValueError('request_started boolean required for failover audit')
     payload=json.dumps({'job_id':b.get('job_id'),'lease_epoch':b.get('lease_epoch'),
                         'error_code':error_code,'request_started':b['request_started'],
                         'detail':str(b.get('detail') or '')[:160]},sort_keys=True,separators=(',',':'))
@@ -114,18 +114,16 @@ def worker_error(con, name, b):
         # Unstarted queued jobs assigned to this PC can safely move to another PC.
         con.execute("UPDATE central_jobs SET target_name=NULL,route_network_group=NULL,updated_at=? "
                     "WHERE status='PENDING' AND target_name=?",(now,name))
-        if b['request_started']:
-            status='REVIEW'
-            con.execute("UPDATE central_jobs SET status='REVIEW',assignee=NULL,lease_until=0,updated_at=? WHERE job_id=?",
-                        (now,job['job_id']))
-        else:
-            status='PENDING'
-            con.execute("UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,target_name=NULL,route_network_group=NULL,updated_at=? WHERE job_id=?",
-                        (now,job['job_id']))
+        # Reassign the same unique job to a healthy PC. The lease epoch is
+        # advanced so the stopped PC cannot later commit a stale result.
+        status='PENDING'
+        con.execute("UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,"
+                    "lease_epoch=lease_epoch+1,target_name=NULL,route_network_group=NULL,updated_at=? WHERE job_id=?",
+                    (now,job['job_id']))
         con.commit()
         return {'status':status,'job_id':job['job_id'],'worker_paused':True,
-                'stop_current_task':True,'preferred_work_class':'OTHER_INFO','reassigned':status=='PENDING',
-                'reason':'SOURCE_CONTACTED_RECONCILE_REQUIRED' if status=='REVIEW' else 'LOCAL_FAILURE_FAILOVER'}
+                'stop_current_task':True,'preferred_work_class':'OTHER_INFO','reassigned':True,
+                'request_started':b['request_started'],'reason':'LOCAL_FAILURE_FAILOVER'}
     except Exception:
         con.rollback()
         raise
