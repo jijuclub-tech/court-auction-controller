@@ -569,7 +569,7 @@ function drawCollectorEvents(){
 async function loadSyncStatus(){
  const r=await api('/api/admin/sync/status');
  const labels={NOT_CONFIGURED:'연결 설정 없음',WAITING:'첫 동기화 대기',STALE:'75분 이상 보고 없음',
-  PENDING_OUTBOX:'전송 대기 자료 있음',CONFLICT:'충돌 검토 필요',SYNCED:'왕복 전송 확인'};
+  PENDING_OUTBOX:'전송 대기 자료 있음',CONFLICT:'충돌 검토 필요',SYNCED:'양방향 전송 응답 확인'};
  const cls=r.status==='SYNCED'?'ok':(r.status==='CONFLICT'?'bad':'wait');
  $('syncState').innerHTML='<span class="pill '+cls+'">'+esc(labels[r.status]||r.status)+'</span>'+
   '<span>상대: '+esc(r.peer_id)+'</span><span>간격: '+esc(Math.round(r.expected_interval_seconds/60))+'분</span>'+
@@ -578,7 +578,8 @@ async function loadSyncStatus(){
  const time=x=>x?ago(new Date(x*1000).toISOString()):'미확인';
  $('syncTable').innerHTML='<tr><th>방향</th><th>마지막 확인</th><th>커서</th><th>건수</th><th>SHA-256</th></tr>'+
   '<tr><td>관제기 → 메인 서버</td><td>'+esc(time(r.last_outbound_at))+'</td><td>'+esc(r.last_outbound_cursor)+'</td><td>'+esc(r.last_outbound_count)+'</td><td>'+esc((r.last_outbound_sha256||'-').slice(0,20))+'</td></tr>'+
-  '<tr><td>메인 서버 → 관제기</td><td>'+esc(time(r.last_inbound_at))+'</td><td>'+esc(r.last_inbound_cursor)+'</td><td>'+esc(r.last_inbound_count)+'</td><td>수신 이벤트 ID·본문 해시 대조</td></tr>';
+  '<tr><td>메인 서버 → 관제기</td><td>'+esc(time(r.last_inbound_at))+'</td><td>'+esc(r.last_inbound_cursor)+'</td><td>'+esc(r.last_inbound_count)+'</td><td>수신 이벤트 ID·본문 해시 대조</td></tr>'+
+  (r.server_manifest?'<tr><td>메인 서버 원장 표식</td><td>'+esc(time(r.server_manifest.generated_at?Date.parse(r.server_manifest.generated_at)/1000:null))+'</td><td>'+esc(r.server_manifest.server_event_cursor)+'</td><td>'+esc(r.server_manifest.case_count)+'건 · '+esc(r.server_manifest.fact_count)+'항목</td><td>'+esc((r.server_manifest.business_hash||'-').slice(0,20))+'</td></tr>':'');
 }
 
 async function loadAuctionCoverage(){
