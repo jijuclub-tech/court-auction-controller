@@ -231,21 +231,52 @@ def ingest_receipt(handler, body):
             con.commit()
             return handler._json(200,{"ok":True,"status":"DUPLICATE_DELIVERY","event_id":event_id})
         duplicate_of=""
+        conflict_with=""
         if result=="success":
             duplicate=con.execute("""SELECT source_id,event_id FROM auction_document_receipts
               WHERE auction_key=? AND doc_type=? AND sha256=? AND result='success' LIMIT 1""",
               (key,doc_type,sha)).fetchone()
+            prior=con.execute("""SELECT source_id,event_id,sha256 FROM auction_document_receipts
+              WHERE auction_key=? AND doc_type=? AND result='success' ORDER BY observed_at LIMIT 1""",
+              (key,doc_type)).fetchone()
             if duplicate:
                 result="duplicate"
                 duplicate_of=duplicate["source_id"]+":"+duplicate["event_id"]
+            elif prior:
+                result="conflict"
+                conflict_with=prior["source_id"]+":"+prior["event_id"]
         at=datetime.utcnow().replace(microsecond=0).isoformat()+"Z"
         con.execute("""INSERT INTO auction_document_receipts
           (collector,event_id,source_id,auction_key,court_code,case_no,item_no,sale_date,doc_type,result,
-           sha256,size_bytes,duplicate_of,observed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-          (name,event_id,source,key,court,case_no,item_no,sale_date,doc_type,result,sha or "",size,duplicate_of,at))
+           sha256,size_bytes,duplicate_of,conflict_with,observed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+          (name,event_id,source,key,court,case_no,item_no,sale_date,doc_type,result,sha or "",size,
+           duplicate_of,conflict_with,at))
         con.commit()
     return handler._json(200,{"ok":True,"status":result.upper(),"auction_key":key,
-                              "duplicate_of":duplicate_of or None})
+                              "duplicate_of":duplicate_of or None,"conflict_with":conflict_with or None})
+
+
+def need_document(handler, query):
+    name=_text(query.get("name"),60)
+    court=_key_text(query.get("court_code"),"court_code",80)
+    case_no=_key_text(query.get("case_no"),"case_no",90)
+    item_no=_key_text(query.get("item_no"),"item_no",30)
+    sale_date=_sale_date(query.get("sale_date"))
+    round_no=" ".join(str(query.get("round_no") or "").split())
+    key=_auction_key(court,case_no,item_no,sale_date,round_no)
+    with handler.db_module() as con:
+        if handler._collector_ok(con,name) is None:
+            return handler._json(403,{"ok":False,"error":"approved collector token required"})
+        docs=[dict(r) for r in con.execute("""SELECT source_id,doc_type,result,sha256,duplicate_of,conflict_with
+            FROM auction_document_receipts WHERE auction_key=? ORDER BY observed_at DESC""",(key,)).fetchall()]
+        schedule=con.execute("SELECT presence,court_status FROM auction_schedule_items WHERE auction_key=?",(key,)).fetchone()
+    received={d["doc_type"] for d in docs if d["result"]=="success"}
+    next_doc="appraisal" if "appraisal" not in received else ("registry" if "registry" not in received else "")
+    return handler._json(200,{"ok":True,"auction_key":key,
+        "schedule_status":schedule["presence"] if schedule else "NOT_IN_OFFICIAL_SCHEDULE",
+        "court_status":schedule["court_status"] if schedule else "",
+        "received_documents":sorted(received),"next_document":next_doc,
+        "already_received":not bool(next_doc),"receipts":docs[:30]})
 
 
 def coverage(handler, query):
@@ -276,17 +307,20 @@ def coverage(handler, query):
         missing_registry=sum(not any(d["doc_type"]=="registry" and d["result"]=="success" for d in doc_map.get(x["auction_key"],[])) for x in scheduled)
         providers={}
         duplicate_count=0
+        conflict_count=0
         for x in scheduled:
             for d in doc_map.get(x["auction_key"],[]):
                 providers[d["source_id"]]=providers.get(d["source_id"],0)+1
                 duplicate_count+=1 if d["result"]=="duplicate" else 0
+                conflict_count+=1 if d["result"]=="conflict" else 0
         observed=run["unique_count"]
         summary.append({"sale_date":sale,"court_code":court,"collector":run["collector"],
           "latest_run_id":run["run_id"],"schedule_status":run["status"],"expected_count":run["expected_count"],
           "received_count":observed,"missing_from_scan":max(0,run["expected_count"]-observed),
           "not_seen_after_complete_scan":sum(x["presence"]!="SCHEDULED" for x in court_items),
           "missing_appraisal":missing_appraisal,"missing_registry":missing_registry,
-          "duplicate_receipts":duplicate_count,"provider_counts":providers,"last_scan_at":run["finished_at"]})
+          "duplicate_receipts":duplicate_count,"conflict_receipts":conflict_count,
+          "provider_counts":providers,"last_scan_at":run["finished_at"]})
     scheduled_keys={x["auction_key"] for x in items}
     item_rows=[]
     for x in items[:5000]:
@@ -301,7 +335,8 @@ def coverage(handler, query):
           "title":x["title"],"address":x["address"],"court_status":x["court_status"],
           "presence":x["presence"],"appraisal_received":has_appraisal,"registry_received":has_registry,
           "next_document":next_doc,"receipts":[{"source_id":d["source_id"],"doc_type":d["doc_type"],
-          "result":d["result"],"sha256":d["sha256"],"duplicate_of":d["duplicate_of"]} for d in received[:12]]})
+          "result":d["result"],"sha256":d["sha256"],"duplicate_of":d["duplicate_of"],
+          "conflict_with":d["conflict_with"]} for d in received[:12]]})
     return handler._json(200,{"ok":True,"range":{"start":start,"end":end},
                              "summary":summary,"items":item_rows,
                              "unmatched_receipts":[{"court_code":d["court_code"],"case_no":d["case_no"],
@@ -312,9 +347,18 @@ def coverage(handler, query):
 
 def route(handler, method, path, query):
     if path not in ("/api/collector/auction/schedule","/api/collector/auction/receipt",
-                    "/api/admin/auction/coverage"):
+                    "/api/collector/auction/need","/api/admin/auction/coverage"):
         return False
     try:
+        if path == "/api/collector/auction/need":
+            if method!="GET":
+                handler._json(405,{"ok":False,"error":"method not allowed"})
+            else:
+                try:
+                    need_document(handler,query)
+                except (ValueError,TypeError,sqlite3.Error) as exc:
+                    handler._json(400,{"ok":False,"error":str(exc)[:160]})
+            return True
         if path.startswith("/api/admin/"):
             if method!="GET":
                 handler._json(405,{"ok":False,"error":"method not allowed"})
