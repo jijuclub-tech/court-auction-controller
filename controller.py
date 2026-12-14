@@ -48,11 +48,12 @@ import performance
 import site_map_ingest
 import collector_dispatch
 import collector_control
+import nas_transfer
 import auction_coverage
 import server_sync
 import collector_key_wallet_T_v0_2 as device_keys
 
-VERSION = "S-0.1.5-CONTROL+T-v0.5-COVERAGE-SYNC-REMOTE-CONTROL"
+VERSION = "S-0.1.6-CONTROL+T-v0.6-NAS-TRANSFER-CONTROL"
 DATA = Path(os.environ.get("CONTROLLER_DATA", "controller_data"))
 DB_PATH = DATA / "controller.db"
 SHOTS = DATA / "shots"
@@ -139,6 +140,7 @@ def init():
         site_map_ingest.init(con, DATA)
         collector_dispatch.init(con)
         collector_control.init(con)
+        nas_transfer.init(con)
         server_sync.init(con)
         auction_coverage.init(con)
         device_keys.init_schema(con)
@@ -313,6 +315,8 @@ class Handler(BaseHTTPRequestHandler):
         if performance.route(self, method, p, q):    # 성과 통계 / 사건 이력 (admin 공통라우트 이전)
             return
         if collector_control.route(self, method, p):
+            return
+        if nas_transfer.route(self, method, p, q):
             return
         if collector_dispatch.route(self, method, p, q):  # 중앙 업무·ACK·분배/중복방지
             return
@@ -556,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
             if r is None:
                 return self._json(403, {"ok": False})
             rev = str(kv_get(con, "rev", "0"))
-            out = {"ok": True, "rev": rev}
+            out = {"ok": True, "rev": rev, "storage_policy": nas_transfer.policy_for(con, name)}
             if q.get("rev", "") == rev:
                 out["unchanged"] = True
             else:
