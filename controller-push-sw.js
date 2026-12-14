@@ -1,0 +1,2 @@
+self.addEventListener('push',event=>{event.waitUntil(self.registration.showNotification('BIDGUARD 관제기',{body:'관리자 확인이 필요한 알림이 있습니다.',tag:'bidguard-controller',data:{url:'/admin'}}));});
+self.addEventListener('notificationclick',event=>{event.notification.close();event.waitUntil((async()=>{const pages=await clients.matchAll({type:'window',includeUncontrolled:true});for(const p of pages){if(new URL(p.url).origin===self.location.origin&&new URL(p.url).pathname==='/admin')return p.focus();}return clients.openWindow('/admin');})());});
