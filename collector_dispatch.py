@@ -53,6 +53,12 @@ def init(con):
       verified_at INTEGER,
       reported_at INTEGER NOT NULL,
       FOREIGN KEY(job_id) REFERENCES central_jobs(job_id));
+    CREATE TABLE IF NOT EXISTS collector_networks (
+      name TEXT PRIMARY KEY, network_group TEXT NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS collector_network_limits (
+      network_group TEXT PRIMARY KEY, consecutive_429 INTEGER NOT NULL DEFAULT 0,
+      cooldown_until INTEGER NOT NULL DEFAULT 0, last_429_at INTEGER NOT NULL DEFAULT 0,
+      last_event_id TEXT NOT NULL DEFAULT '');
     """)
 
 def _job(row):
@@ -94,10 +100,83 @@ def enqueue(con, b):
         con.rollback()
         raise
 
+def _network_group(con, name):
+    row=con.execute('SELECT network_group FROM collector_networks WHERE name=?',(name,)).fetchone()
+    return row['network_group'] if row else 'UNASSIGNED:'+name
+
+def _cooldown(con, group):
+    row=con.execute('SELECT consecutive_429,cooldown_until,last_429_at,last_event_id FROM collector_network_limits WHERE network_group=?',(group,)).fetchone()
+    return dict(row) if row else {'consecutive_429':0,'cooldown_until':0,'last_429_at':0,'last_event_id':''}
+
+def set_network_group(con, b):
+    name=str(b.get('name') or '').strip()
+    group=str(b.get('network_group') or '').strip()
+    if not name or len(name)>60 or not re.fullmatch(r'[A-Za-z0-9_.:-]{2,80}',group):
+        raise ValueError('collector name and explicit network_group required')
+    con.execute('INSERT INTO collector_networks(name,network_group,updated_at) VALUES(?,?,?) '
+                'ON CONFLICT(name) DO UPDATE SET network_group=excluded.network_group,updated_at=excluded.updated_at',
+                (name,group,_clock()))
+    return {'name':name,'network_group':group}
+
+def _release_group_jobs(con, group, now):
+    con.execute("""UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,updated_at=?
+      WHERE status IN ('LEASED','ACKED') AND assignee IN
+        (SELECT name FROM collector_networks WHERE network_group=?)""",(now,group))
+
+def rate_limit_429(con, name, b):
+    event_id=str(b.get('event_id') or '')
+    if not re.fullmatch(r'[A-Za-z0-9_.:-]{8,120}',event_id):
+        raise ValueError('stable event_id required')
+    if b.get('status_code')!=429:
+        raise ValueError('status_code must be 429')
+    payload=json.dumps({'job_id':b.get('job_id'),'lease_epoch':b.get('lease_epoch'),
+                        'status_code':429,'reason':str(b.get('reason') or '')[:120]},
+                       sort_keys=True,separators=(',',':'))
+    digest=hashlib.sha256(payload.encode()).hexdigest()
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        old=con.execute('SELECT payload_sha256 FROM central_job_events WHERE event_id=?',(event_id,)).fetchone()
+        if old:
+            if not hmac.compare_digest(old['payload_sha256'],digest):
+                raise FileExistsError('same event_id with different content')
+            con.commit()
+            return {'status':'DUPLICATE_DELIVERY','event_id':event_id}
+        job=_owned(con,name,b,('LEASED','ACKED'))
+        now=_clock()
+        group=_network_group(con,name)
+        state=_cooldown(con,group)
+        count=int(state['consecutive_429'])+1
+        handoff=count>=2
+        until=now+1800 if handoff else 0
+        con.execute("""INSERT INTO collector_network_limits
+          (network_group,consecutive_429,cooldown_until,last_429_at,last_event_id)
+          VALUES(?,?,?,?,?) ON CONFLICT(network_group) DO UPDATE SET
+          consecutive_429=excluded.consecutive_429,cooldown_until=excluded.cooldown_until,
+          last_429_at=excluded.last_429_at,last_event_id=excluded.last_event_id""",
+          (group,count,until,now,event_id))
+        con.execute('INSERT INTO central_job_events VALUES (?,?,?,?,?,?,?)',
+                    (event_id,job['job_id'],name,job['lease_epoch'],'rate_limit_429',digest,now))
+        con.execute("""UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,updated_at=?
+          WHERE job_id=? AND status IN ('LEASED','ACKED')""",(now,job['job_id']))
+        if handoff:
+            _release_group_jobs(con,group,now)
+        con.commit()
+        return {'status':'RATE_LIMIT_WAIT','network_group':group,'consecutive_429':count,
+                'handoff_required':handoff,'cooldown_until':until or None,
+                'wait_seconds':1800 if handoff else 0,'job_status':'PENDING'}
+    except Exception:
+        con.rollback()
+        raise
+
 def claim(con, name):
     now = _clock()
     con.execute('BEGIN IMMEDIATE')
     try:
+        group=_network_group(con,name)
+        limit=_cooldown(con,group)
+        if int(limit['cooldown_until'])>now:
+            con.commit()
+            return None
         # Expired work requires reconciliation, never blind duplicate allocation.
         con.execute("UPDATE central_jobs SET status='REVIEW',updated_at=? WHERE status IN ('LEASED','ACKED') AND lease_until<=?",
                     (now,now))
@@ -106,6 +185,14 @@ def claim(con, name):
         if own:
             result = _job(own)
         else:
+            busy=con.execute("""SELECT 1 FROM central_jobs j
+              LEFT JOIN collector_networks n ON n.name=j.assignee
+              WHERE j.status IN ('LEASED','ACKED') AND j.lease_until>? AND j.assignee<>?
+              AND COALESCE(n.network_group,'UNASSIGNED:'||j.assignee)=? LIMIT 1""",
+              (now,name,group)).fetchone()
+            if busy:
+                con.commit()
+                return None
             job = con.execute("""SELECT * FROM central_jobs WHERE status='PENDING'
                 AND (target_name IS NULL OR target_name=?) ORDER BY
                 CASE WHEN target_name=? THEN 0 ELSE 1 END,
@@ -172,6 +259,10 @@ def report(con, name, b):
                     (job['job_id'],event_id,outcome,sha or None,size,now))
         state = 'REPORTED' if outcome == 'success' else ('SKIPPED' if outcome == 'duplicate' else 'FAILED')
         con.execute('UPDATE central_jobs SET status=?,updated_at=? WHERE job_id=?',(state,now,job['job_id']))
+        if outcome in ('success','duplicate'):
+            group=_network_group(con,name)
+            con.execute("""UPDATE collector_network_limits SET consecutive_429=0,cooldown_until=0
+              WHERE network_group=?""",(group,))
         con.commit()
         return {'job_id':job['job_id'],'status':state,'verified':False}
     except Exception:
@@ -225,7 +316,8 @@ def verify(con,b):
 
 def route(handler, method, path, query):
     if path not in ('/api/admin/jobs','/api/admin/jobs/reconcile','/api/admin/jobs/verify',
-                    '/api/collector/jobs/claim','/api/collector/jobs/ack','/api/collector/jobs/report'):
+                    '/api/admin/collectors/network','/api/collector/jobs/claim','/api/collector/jobs/ack',
+                    '/api/collector/jobs/report','/api/collector/jobs/rate-limit'):
         return False
     if path.startswith('/api/admin/'):
         if not handler._admin():
@@ -244,7 +336,13 @@ def route(handler, method, path, query):
         if path == '/api/admin/jobs' and method == 'GET':
             with handler.db_module() as con:
                 rows = con.execute('SELECT * FROM central_jobs ORDER BY created_at DESC,job_id DESC LIMIT 150').fetchall()
-            out = {'ok':True,'jobs':[_job(r) for r in rows]}
+                networks = con.execute("""SELECT n.name,n.network_group,n.updated_at,
+                  COALESCE(l.consecutive_429,0) consecutive_429,COALESCE(l.cooldown_until,0) cooldown_until,
+                  COALESCE(l.last_429_at,0) last_429_at
+                  FROM collector_networks n LEFT JOIN collector_network_limits l
+                  ON l.network_group=n.network_group ORDER BY n.name""").fetchall()
+            out = {'ok':True,'jobs':[_job(r) for r in rows],
+                   'collector_networks':[dict(r) for r in networks]}
         elif path == '/api/admin/jobs' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,'job':enqueue(con,handler._body())}
@@ -254,15 +352,37 @@ def route(handler, method, path, query):
         elif path == '/api/admin/jobs/verify' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,**verify(con,handler._body())}
+        elif path == '/api/admin/collectors/network' and method == 'POST':
+            with handler.db_module() as con:
+                out = {'ok':True,**set_network_group(con,handler._body())}
         elif path == '/api/collector/jobs/claim' and method == 'POST':
             with handler.db_module() as con:
-                out = {'ok':True,'job':claim(con,name)}
+                job=claim(con,name)
+                out={'ok':True,'job':job}
+                if job is None:
+                    group=_network_group(con,name)
+                    state=_cooldown(con,group)
+                    if state['cooldown_until']>_clock():
+                        out.update({'reason':'NETWORK_429_COOLDOWN','network_group':group,
+                                    'retry_after_seconds':state['cooldown_until']-_clock()})
+                    else:
+                        busy=con.execute("""SELECT 1 FROM central_jobs j
+                          LEFT JOIN collector_networks n ON n.name=j.assignee
+                          WHERE j.status IN ('LEASED','ACKED') AND j.lease_until>? AND j.assignee<>?
+                          AND COALESCE(n.network_group,'UNASSIGNED:'||j.assignee)=? LIMIT 1""",
+                          (_clock(),name,group)).fetchone()
+                        if busy:
+                            out.update({'reason':'PUBLIC_IP_GROUP_BUSY','network_group':group,
+                                        'retry_after_seconds':30})
         elif path == '/api/collector/jobs/ack' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,**ack(con,name,body)}
         elif path == '/api/collector/jobs/report' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,**report(con,name,body)}
+        elif path == '/api/collector/jobs/rate-limit' and method == 'POST':
+            with handler.db_module() as con:
+                out = {'ok':True,**rate_limit_429(con,name,body)}
         else:
             handler._json(405,{'ok':False,'error':'method not allowed'})
             return True
