@@ -44,12 +44,13 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 import learning
+import controller_push_T_v0_1 as mobile_push
 import performance
 import site_map_ingest
 import collector_dispatch
 import collector_key_wallet_T_v0_2 as device_keys
 
-VERSION = "S-0.1.2-CONTROL+T-v0.2-KEYS"
+VERSION = "S-0.1.2-CONTROL+T-v0.3-PUSH"
 DATA = Path(os.environ.get("CONTROLLER_DATA", "controller_data"))
 DB_PATH = DATA / "controller.db"
 SHOTS = DATA / "shots"
@@ -285,6 +286,17 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, method):
         u = urlparse(self.path)
         p, q = u.path.rstrip("/") or "/", {k: v[0] for k, v in parse_qs(u.query).items()}
+        if mobile_push.route(self, method, p, db):
+            return
+        if method == "GET" and p in ("/controller-push-sw.js", "/controller-push-manifest.json", "/controller-push-icon.svg"):
+            data = (HERE / p[1:]).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", {".js":"application/javascript", ".json":"application/manifest+json", ".svg":"image/svg+xml"}[Path(p).suffix])
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if site_map_ingest.route(self, method, p, q):
             return
         if method == "GET" and p == "/api/health":
@@ -492,6 +504,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._store_answer(cid, ans, "controller_ai")
                 return self._json(200, {"ok": True, "id": cid, "status": "answered", **ans})
             return self._json(200, {"ok": True, "id": cid, "status": "pending"})
+        try:
+            mobile_push.enqueue(db, "call-"+cid)
+        except sqlite3.Error:
+            print("mobile push enqueue failed")
         link = (PUBLIC_URL.rstrip("/") + "/admin#" + cid) if PUBLIC_URL else ""
         notify({"type": "collector_manager_call", "collector": name, "id": cid, "phone": bool(b.get("phone")),
                 "reason": row[6][:200], "goal": row[7][:200], "link": link})
@@ -715,6 +731,7 @@ def main():
     ap.add_argument("--port", type=int, default=8770)
     a = ap.parse_args()
     init()
+    threading.Thread(target=mobile_push.loop, args=(db,), daemon=True, name="mobile-push").start()
     threading.Thread(target=_performance_close_loop, daemon=True, name="performance-close").start()
     if not ADMIN_TOKEN:
         print("경고: CONTROLLER_ADMIN_TOKEN 이 없어 관리인 화면(/admin)을 쓸 수 없습니다.")
