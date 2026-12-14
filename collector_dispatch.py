@@ -86,7 +86,7 @@ WORKER_LOCAL_ERRORS = {'PROCESS_CRASH','BROWSER_CRASH','LOCAL_STORAGE_ERROR',
                        'PICO_DISCONNECTED','LOCAL_PC_FAILURE'}
 
 def worker_error(con, name, b):
-    """Pause a broken PC; only a job proven not to have contacted its source may auto-fail over."""
+    """Pause auction work on a broken PC and reassign its unique job to a healthy peer."""
     event_id=str(b.get('event_id') or '')
     error_code=str(b.get('error_code') or '').upper()
     if not re.fullmatch(r'[A-Za-z0-9_.:-]{8,120}',event_id):
@@ -99,7 +99,7 @@ def worker_error(con, name, b):
         raise ValueError('source access blocks must be held at the source, not failed over')
     payload=json.dumps({'job_id':b.get('job_id'),'lease_epoch':b.get('lease_epoch'),
                         'error_code':error_code,'request_started':b['request_started'],
-                        'detail':str(b.get('detail') or '')[:160]},sort_keys=True,separators=(',',':'))
+                        'source_access_blocked':False,'detail':str(b.get('detail') or '')[:160]},sort_keys=True,separators=(',',':'))
     digest=hashlib.sha256(payload.encode()).hexdigest()
     con.execute('BEGIN IMMEDIATE')
     try:
