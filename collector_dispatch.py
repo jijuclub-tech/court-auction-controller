@@ -420,8 +420,10 @@ def route(handler, method, path, query):
                   COALESCE(l.last_429_at,0) last_429_at
                   FROM collector_networks n LEFT JOIN collector_network_limits l
                   ON l.network_group=n.network_group ORDER BY n.name""").fetchall()
+                paused = con.execute('SELECT name,paused_at,error_code,detail FROM collector_pauses ORDER BY paused_at DESC').fetchall()
             out = {'ok':True,'jobs':[_job(r) for r in rows],
-                   'collector_networks':[dict(r) for r in networks]}
+                   'collector_networks':[dict(r) for r in networks],
+                   'paused_collectors':[dict(r) for r in paused]}
         elif path == '/api/admin/jobs' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,'job':enqueue(con,handler._body())}
