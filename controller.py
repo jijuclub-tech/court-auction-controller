@@ -47,11 +47,12 @@ import learning
 import performance
 import site_map_ingest
 import collector_dispatch
+import collector_control
 import auction_coverage
 import server_sync
 import collector_key_wallet_T_v0_2 as device_keys
 
-VERSION = "S-0.1.4-CONTROL+T-v0.4-COVERAGE-SYNC"
+VERSION = "S-0.1.5-CONTROL+T-v0.5-COVERAGE-SYNC-REMOTE-CONTROL"
 DATA = Path(os.environ.get("CONTROLLER_DATA", "controller_data"))
 DB_PATH = DATA / "controller.db"
 SHOTS = DATA / "shots"
@@ -137,6 +138,7 @@ def init():
         performance.init(con)
         site_map_ingest.init(con, DATA)
         collector_dispatch.init(con)
+        collector_control.init(con)
         server_sync.init(con)
         auction_coverage.init(con)
         device_keys.init_schema(con)
@@ -310,7 +312,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._page()
         if performance.route(self, method, p, q):    # 성과 통계 / 사건 이력 (admin 공통라우트 이전)
             return
-        if collector_dispatch.route(self, method, p, q):  # 2대 수집기 중앙 업무/ACK/중복방지
+        if collector_control.route(self, method, p):
+            return
+        if collector_dispatch.route(self, method, p, q):  # 중앙 업무·ACK·분배/중복방지
             return
         if p.startswith("/api/admin/"):
             if not self._admin():
@@ -538,6 +542,7 @@ class Handler(BaseHTTPRequestHandler):
                     # 보급형에는 관제기 단계를 보내지 않음
                     lv = out["ladder"].get("levels", {})
                     lv["3"] = [x for x in lv.get("3", []) if x.get("kind") != "controller"]
+            out["commands"] = collector_control.pull(con,name)
             pr = con.execute("SELECT * FROM programs WHERE approved=1 ORDER BY created_at DESC, rowid DESC LIMIT 1").fetchone()
             if pr:
                 out["program"] = {"version": pr["version"], "file": pr["file"], "sha256": pr["sha256"], "approved": True}
@@ -666,11 +671,12 @@ class Handler(BaseHTTPRequestHandler):
             with db() as con:
                 return self._json(200, {
                     "ok": True, "version": VERSION, "rev": kv_get(con, "rev", "0"),
-                    "collectors": [dict(r) for r in con.execute("SELECT name,type,status,first_seen,last_seen,version,"
+                    "collectors": [dict(r) for r in con.execute("SELECT name,type,status,first_seen,last_seen,version,last_state,"
                                      "CASE WHEN token_hash<>'' THEN 1 ELSE 0 END has_access_key FROM collectors ORDER BY name")],
                     "calls": [self._call_row(r, with_shot=r["status"] == "pending") for r in
                               con.execute("SELECT * FROM calls ORDER BY created_at DESC LIMIT 40")],
                     "instructions": [dict(r) for r in con.execute("SELECT * FROM instructions ORDER BY created_at DESC LIMIT 30")],
+                    "collector_commands": collector_control.recent(con),
                     "reports": [dict(r) for r in con.execute("SELECT id,name,at,case_no,task_type,success,needs_human FROM reports ORDER BY id DESC LIMIT 30")],
                     "collector_events": [dict(r) for r in con.execute(
                         "SELECT name,event_id,at,kind,state,version,result,file_name,sha256,size_bytes,court_id,case_no,error_code,error_summary,needs_grok "
