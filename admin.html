@@ -165,7 +165,10 @@ td,th{padding:10px 8px}
  <div class="card"><h2>경매 작업 큐 · 공인 IP별 이관</h2>
  <p class="mut">같은 공인 IP의 수집기는 한 번에 한 대만 작업합니다. 429가 보고되면 같은 출처의 대기 작업을 해당 IP 묶음에 고정합니다. 두 번 연속 보고되면 해당 묶음을 30분 쉬게 하고 같은 묶음의 미완료 작업을 대기열에 보류합니다. 보류된 작업은 원래 IP 묶음에 고정되어 쿨다운 뒤 같은 묶음만 재개할 수 있습니다. 같은 출처 요청을 다른 IP로 넘기지 않습니다. 장비마다 실제 공인 IP가 같은 경우 같은 묶음 이름을 지정하십시오.</p>
  <div class="row"><input id="netCollector" placeholder="등록된 수집기 이름"><input id="netGroup" placeholder="공인 IP 묶음 이름 (예: WAN-1)"><button class="go" onclick="saveNetworkGroup()">IP 묶음 저장</button><button onclick="loadDispatchJobs()">새로고침</button></div>
- <h3>수집기 IP 묶음 · 429 대기</h3><table id="dispatchNetworks"></table></div>
+ <h3>수집기 IP 묶음 · 429 대기</h3><table id="dispatchNetworks"></table>
+ <h3>경매 작업이 멈춘 PC · 복구 확인</h3>
+ <p class="mut">PC 자체 오류가 보고되면 해당 PC의 경매 작업을 멈추고 미완료 작업은 정상 PC에 재배정합니다. 멈춘 PC는 다른 정보 수집 작업을 요청할 수 있으며, 정상 상태 확인이 3회 연속되면 경매 작업을 다시 받습니다.</p>
+ <table id="pausedCollectors"></table></div>
  <div class="card"><h3>최근 중앙 작업</h3><table id="dispatchJobs"></table></div>
 </section>
 
@@ -586,10 +589,20 @@ async function loadDispatchJobs(){
    const wait=n.cooldown_until>now?Math.ceil((n.cooldown_until-now)/60)+'분 대기':'정상';
    return '<tr><td>'+esc(n.name)+'</td><td>'+esc(n.network_group)+'</td><td>'+esc(n.consecutive_429)+'</td><td>'+esc(wait)+'</td><td>'+esc(n.last_429_at?ago(new Date(n.last_429_at*1000).toISOString()):'-')+'</td></tr>';
   }).join(''):'<tr><td colspan="5" class="mut">수집기별 공인 IP 묶음이 아직 등록되지 않았습니다. 지정 전에는 자동 이관이 다른 공인 IP를 보장할 수 없습니다.</td></tr>');
- $('dispatchJobs').innerHTML='<tr><th>상태</th><th>사건·물건</th><th>자료</th><th>수집기</th><th>기한</th></tr>'+
-  ((r.jobs||[]).length?r.jobs.map(j=>'<tr><td>'+esc(j.status)+'</td><td>'+esc([j.court_id,j.case_no,j.item_no].filter(Boolean).join(' · '))+'</td>'+
+ $('pausedCollectors').innerHTML='<tr><th>수집기</th><th>오류</th><th>원인 기록</th><th>정상 확인</th><th>작업</th></tr>'+
+  ((r.paused_collectors||[]).length?r.paused_collectors.map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+esc(p.error_code)+'</td><td>'+esc(p.detail||'-')+'</td>'+
+   '<td>'+esc(p.good_health_count||0)+' / 3</td><td><button data-resume-collector="'+esc(p.name)+'">관리자 재개</button></td></tr>').join(''):
+   '<tr><td colspan="5" class="mut">경매 작업이 정지된 PC가 없습니다.</td></tr>');
+ document.querySelectorAll('[data-resume-collector]').forEach(b=>b.onclick=()=>resumeCollector(b.getAttribute('data-resume-collector')));
+ $('dispatchJobs').innerHTML='<tr><th>종류</th><th>상태</th><th>사건·물건</th><th>자료</th><th>수집기</th><th>기한</th></tr>'+
+  ((r.jobs||[]).length?r.jobs.map(j=>'<tr><td>'+esc(j.work_class||'COURT_AUCTION')+'</td><td>'+esc(j.status)+'</td><td>'+esc([j.court_id,j.case_no,j.item_no].filter(Boolean).join(' · '))+'</td>'+
    '<td>'+esc(j.doc_type)+' · '+esc(j.doc_version)+'</td><td>'+esc(j.assignee||'대기열')+'</td><td>'+esc(j.lease_until?ago(new Date(j.lease_until*1000).toISOString()):'-')+'</td></tr>').join(''):
-   '<tr><td colspan="5" class="mut">중앙 작업이 없습니다.</td></tr>');
+   '<tr><td colspan="6" class="mut">중앙 작업이 없습니다.</td></tr>');
+}
+async function resumeCollector(name){
+ await api('/api/admin/collectors/resume',{name});
+ toast('관리자 재개를 적용했습니다.');
+ await loadDispatchJobs();
 }
 async function saveNetworkGroup(){
  const name=$('netCollector').value.trim(),group=$('netGroup').value.trim();
