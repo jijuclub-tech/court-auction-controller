@@ -113,6 +113,8 @@ def set_network_group(con, b):
     group=str(b.get('network_group') or '').strip()
     if not name or len(name)>60 or not re.fullmatch(r'[A-Za-z0-9_.:-]{2,80}',group):
         raise ValueError('collector name and explicit network_group required')
+    if not con.execute('SELECT 1 FROM collectors WHERE name=?',(name,)).fetchone():
+        raise ValueError('collector must be registered before network assignment')
     con.execute('INSERT INTO collector_networks(name,network_group,updated_at) VALUES(?,?,?) '
                 'ON CONFLICT(name) DO UPDATE SET network_group=excluded.network_group,updated_at=excluded.updated_at',
                 (name,group,_clock()))
