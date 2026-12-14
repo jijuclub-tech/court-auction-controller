@@ -361,7 +361,7 @@ def report(con, name, b):
                     (job['job_id'],event_id,outcome,sha or None,size,now))
         state = 'REPORTED' if outcome == 'success' else ('SKIPPED' if outcome == 'duplicate' else 'FAILED')
         con.execute('UPDATE central_jobs SET status=?,updated_at=? WHERE job_id=?',(state,now,job['job_id']))
-        if outcome in ('success','duplicate'):
+        if outcome in ('success','duplicate') and job['work_class']=='COURT_AUCTION':
             group=_network_group(con,name)
             con.execute("""UPDATE collector_network_limits SET consecutive_429=0,cooldown_until=0
               WHERE network_group=?""",(group,))
@@ -479,7 +479,7 @@ def route(handler, method, path, query):
                 if job is None and not (paused and work_class=='COURT_AUCTION'):
                     group=_network_group(con,name)
                     state=_cooldown(con,group)
-                    if state['cooldown_until']>_clock():
+                    if work_class=='COURT_AUCTION' and state['cooldown_until']>_clock():
                         out.update({'reason':'NETWORK_429_COOLDOWN','network_group':group,
                                     'retry_after_seconds':state['cooldown_until']-_clock()})
                     else:
