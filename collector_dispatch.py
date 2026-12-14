@@ -171,6 +171,10 @@ def rate_limit_429(con, name, b):
           (group,now,job['job_id']))
         if handoff:
             _release_group_jobs(con,group,now)
+            # Pin queued work for this same provider/source to the affected
+            # egress group too; another IP must not pick it up during cooldown.
+            con.execute("""UPDATE central_jobs SET route_network_group=?,updated_at=?
+              WHERE source_id=? AND status='PENDING'""",(group,now,job['source_id']))
         con.commit()
         return {'status':'RATE_LIMIT_WAIT','network_group':group,'consecutive_429':count,
                 'handoff_required':False,'same_group_resume':True,'cooldown_until':until or None,
