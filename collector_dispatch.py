@@ -177,7 +177,7 @@ def rate_limit_429(con, name, b):
           WHERE source_id=? AND status='PENDING'""",(group,now,job['source_id']))
         con.commit()
         return {'status':'RATE_LIMIT_WAIT','network_group':group,'consecutive_429':count,
-                'handoff_required':False,'same_group_resume':True,'cooldown_until':until or None,
+                'cross_network_handoff':False,'same_group_resume':True,'cooldown_until':until or None,
                 'wait_seconds':1800 if handoff else 0,'job_status':'PENDING'}
     except Exception:
         con.rollback()
