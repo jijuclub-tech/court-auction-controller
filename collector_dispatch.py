@@ -24,6 +24,7 @@ def init(con):
       item_no TEXT NOT NULL,
       doc_type TEXT NOT NULL,
       doc_version TEXT NOT NULL,
+      work_class TEXT NOT NULL DEFAULT 'COURT_AUCTION',
       target_name TEXT,
       route_network_group TEXT,
       priority INTEGER NOT NULL DEFAULT 0,
@@ -68,10 +69,12 @@ def init(con):
     columns={r['name'] for r in con.execute('PRAGMA table_info(central_jobs)').fetchall()}
     if 'route_network_group' not in columns:
         con.execute('ALTER TABLE central_jobs ADD COLUMN route_network_group TEXT')
+    if 'work_class' not in columns:
+        con.execute("ALTER TABLE central_jobs ADD COLUMN work_class TEXT NOT NULL DEFAULT 'COURT_AUCTION'")
 
 def _job(row):
     return {k: row[k] for k in ('job_id','source_id','court_id','case_no','item_no','doc_type',
-                                'doc_version','target_name','priority','status','assignee',
+                                'doc_version','work_class','target_name','priority','status','assignee',
                                 'lease_epoch','lease_until')} if row else None
 
 WORKER_LOCAL_ERRORS = {'PROCESS_CRASH','BROWSER_CRASH','LOCAL_STORAGE_ERROR',
@@ -120,7 +123,7 @@ def worker_error(con, name, b):
                         (now,job['job_id']))
         con.commit()
         return {'status':status,'job_id':job['job_id'],'worker_paused':True,
-                'stop_worker':True,'reassigned':status=='PENDING',
+                'stop_current_task':True,'preferred_work_class':'OTHER_INFO','reassigned':status=='PENDING',
                 'reason':'SOURCE_CONTACTED_RECONCILE_REQUIRED' if status=='REVIEW' else 'LOCAL_FAILURE_FAILOVER'}
     except Exception:
         con.rollback()
@@ -146,6 +149,9 @@ def _work_key(b):
 
 def enqueue(con, b):
     key = _work_key(b)
+    work_class=str(b.get('work_class') or 'COURT_AUCTION').upper()
+    if work_class not in ('COURT_AUCTION','OTHER_INFO'):
+        raise ValueError('work_class must be COURT_AUCTION or OTHER_INFO')
     target = b.get('target_name') or None
     if target and (not isinstance(target, str) or len(target) > 60):
         raise ValueError('bad target_name')
@@ -157,8 +163,8 @@ def enqueue(con, b):
     try:
         con.execute("""INSERT OR IGNORE INTO central_jobs
         (job_id,work_key,source_id,court_id,case_no,item_no,doc_type,doc_version,
-         target_name,priority,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (uuid.uuid4().hex,key,*json.loads(key),target,priority,now,now))
+         work_class,target_name,priority,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (uuid.uuid4().hex,key,*json.loads(key),work_class,target,priority,now,now))
         row = con.execute('SELECT * FROM central_jobs WHERE work_key=?',(key,)).fetchone()
         con.commit()
         return _job(row)
@@ -244,7 +250,9 @@ def rate_limit_429(con, name, b):
         con.rollback()
         raise
 
-def claim(con, name):
+def claim(con, name, work_class='COURT_AUCTION'):
+    if work_class not in ('COURT_AUCTION','OTHER_INFO'):
+        raise ValueError('unknown work_class')
     now = _clock()
     con.execute('BEGIN IMMEDIATE')
     try:
@@ -270,10 +278,10 @@ def claim(con, name):
                 con.commit()
                 return None
             job = con.execute("""SELECT * FROM central_jobs WHERE status='PENDING'
-                AND (target_name IS NULL OR target_name=?)
+                AND work_class=? AND (target_name IS NULL OR target_name=?)
                 AND (route_network_group IS NULL OR route_network_group=?)
                 ORDER BY CASE WHEN target_name=? THEN 0 ELSE 1 END,
-                priority DESC,created_at ASC,job_id ASC LIMIT 1""",(name,group,name)).fetchone()
+                priority DESC,created_at ASC,job_id ASC LIMIT 1""",(work_class,name,group,name)).fetchone()
             if job:
                 con.execute("UPDATE central_jobs SET status='LEASED',assignee=?,lease_epoch=lease_epoch+1,lease_until=?,updated_at=? WHERE job_id=? AND status='PENDING'",
                             (name,now+LEASE_SECONDS,now,job['job_id']))
@@ -442,13 +450,16 @@ def route(handler, method, path, query):
         elif path == '/api/collector/jobs/claim' and method == 'POST':
             with handler.db_module() as con:
                 paused=con.execute('SELECT error_code,paused_at FROM collector_pauses WHERE name=?',(name,)).fetchone()
-                if paused:
-                    out={'ok':True,'job':None,'reason':'COLLECTOR_PAUSED','stop_worker':True,
-                         'error_code':paused['error_code'],'paused_at':paused['paused_at']}
+                work_class=str(body.get('work_class') or 'COURT_AUCTION').upper()
+                job=None
+                if paused and work_class=='COURT_AUCTION':
+                    out={'ok':True,'job':None,'reason':'AUCTION_WORK_PAUSED',
+                         'preferred_work_class':'OTHER_INFO','error_code':paused['error_code'],
+                         'paused_at':paused['paused_at']}
                 else:
-                    job=claim(con,name)
-                    out={'ok':True,'job':job}
-                if job is None:
+                    job=claim(con,name,work_class)
+                    out={'ok':True,'job':job,'work_class':work_class}
+                if job is None and not (paused and work_class=='COURT_AUCTION'):
                     group=_network_group(con,name)
                     state=_cooldown(con,group)
                     if state['cooldown_until']>_clock():
