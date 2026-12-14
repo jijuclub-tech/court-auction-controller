@@ -47,6 +47,7 @@ import learning
 import performance
 import site_map_ingest
 import collector_dispatch
+import auction_coverage
 import collector_key_wallet_T_v0_2 as device_keys
 
 VERSION = "S-0.1.3-CONTROL+T-v0.3-TELEMETRY"
@@ -135,6 +136,7 @@ def init():
         performance.init(con)
         site_map_ingest.init(con, DATA)
         collector_dispatch.init(con)
+        auction_coverage.init(con)
         device_keys.init_schema(con)
 
 
@@ -295,6 +297,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         p, q = u.path.rstrip("/") or "/", {k: v[0] for k, v in parse_qs(u.query).items()}
         if site_map_ingest.route(self, method, p, q):
+            return
+        if auction_coverage.route(self, method, p, q):
             return
         if method == "GET" and p == "/api/health":
             return self._json(200, {"ok": True, "version": VERSION, "time": now()})
