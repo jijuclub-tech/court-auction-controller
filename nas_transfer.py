@@ -146,6 +146,12 @@ def receive(con, name, body):
         raise ValueError("stable event_id required")
     file_name = _safe_file(body.get("file_name"))
     rel = _safe_rel(body.get("nas_relative_path"))
+    policy = policy_for(con, name)
+    if not policy:
+        raise ValueError("NAS storage policy has not been assigned by the controller")
+    root = policy["nas_relative_root"].rstrip("/")
+    if rel != root and not rel.startswith(root + "/"):
+        raise ValueError("nas_relative_path is outside this collector's assigned NAS directory")
     sha = str(body.get("sha256") or "").lower()
     size = body.get("size_bytes")
     if not SHA.fullmatch(sha) or type(size) is not int or size <= 0:
@@ -163,6 +169,8 @@ def receive(con, name, body):
                   "status": status, "detail": detail}
     digest = hashlib.sha256(json.dumps(normalized, ensure_ascii=False, sort_keys=True,
                                        separators=(",", ":")).encode()).hexdigest()
+    duplicate_hash = con.execute("SELECT 1 FROM nas_transfer_receipts WHERE sha256=? LIMIT 1",
+                                (sha,)).fetchone() is not None
     old = con.execute("SELECT payload_sha256,status FROM nas_transfer_receipts "
                       "WHERE collector=? AND event_id=?", (name, event_id)).fetchone()
     if old:
@@ -186,7 +194,8 @@ def receive(con, name, body):
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
       (name, event_id, int(time.time()), case_no, item_no, doc_type, file_name,
        rel, sha, size, final_status, verified_at, detail, digest))
-    return {"status": final_status, "event_id": event_id, "verified": final_status == "VERIFIED"}
+    return {"status": final_status, "event_id": event_id,
+            "verified": final_status == "VERIFIED", "duplicate_hash": duplicate_hash}
 
 
 def verify_pending(con, limit=100):
@@ -220,11 +229,14 @@ def admin_state(con):
     rows = [dict(r) for r in con.execute("""SELECT collector,event_id,reported_at,case_no,item_no,
       doc_type,file_name,nas_relative_path,sha256,size_bytes,status,verified_at,detail
       FROM nas_transfer_receipts ORDER BY reported_at DESC LIMIT 200""")]
-    return {"policies": policies, "totals": totals, "receipts": rows}
+    duplicate_hashes = con.execute("""SELECT COUNT(*) FROM
+      (SELECT sha256 FROM nas_transfer_receipts GROUP BY sha256 HAVING COUNT(*)>1)""").fetchone()[0]
+    return {"policies": policies, "totals": totals, "duplicate_hash_groups": duplicate_hashes,
+            "receipts": rows}
 
 
 def route(handler, method, path, query):
-    if path not in ("/api/admin/nas-transfer", "/api/collector/nas-transfer",
+    if path not in ("/api/admin/nas-transfer", "/api/collector/nas-transfer", "/api/collector/nas-transfer/batch",
                     "/api/admin/nas-transfer/verify"):
         return False
     try:
@@ -251,7 +263,7 @@ def route(handler, method, path, query):
                 out = verify_pending(con)
             handler._json(200, {"ok": True, **out})
             return True
-        elif path == "/api/collector/nas-transfer":
+        elif path in ("/api/collector/nas-transfer", "/api/collector/nas-transfer/batch"):
             if method != "POST":
                 handler._json(405, {"ok": False, "error": "method not allowed"})
                 return True
@@ -261,7 +273,16 @@ def route(handler, method, path, query):
                 if handler._collector_ok(con, name) is None:
                     handler._json(403, {"ok": False, "error": "approved collector token required"})
                     return True
-                out = receive(con, name, body)
+                if path.endswith("/batch"):
+                    items = body.get("items")
+                    if not isinstance(items, list) or not 1 <= len(items) <= 1000:
+                        raise ValueError("items must contain 1..1000 transfer records")
+                    results = [receive(con, name, item) for item in items if isinstance(item, dict)]
+                    if len(results) != len(items):
+                        raise ValueError("each transfer record must be an object")
+                    out = {"accepted": len(results), "results": results}
+                else:
+                    out = receive(con, name, body)
             handler._json(200, {"ok": True, **out})
             return True
         handler._json(405, {"ok": False, "error": "method not allowed"})
