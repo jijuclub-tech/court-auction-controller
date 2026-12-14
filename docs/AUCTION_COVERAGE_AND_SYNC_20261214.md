@@ -57,7 +57,7 @@
 
 ## PC 장애 작업 재분배
 
-PC 자체 오류는 `POST /api/collector/jobs/worker-error`로 보고합니다. 관제기는 그 PC의 경매 작업을 멈추고 고유 job ID를 유지한 채 정상 PC가 이어받도록 대기열에 반환합니다. 실패 PC는 `work_class=OTHER_INFO` 작업을 요청할 수 있습니다. `POST /api/collector/jobs/health`에서 정상 점검이 30초 이상 간격으로 3회 확인되면 경매 작업을 자동 재개합니다. 수집기 쪽 오류·작업 클래스·복구 보고 어댑터는 별도 연결이 필요합니다.
+PC 자체 오류는 `POST /api/collector/jobs/worker-error`로 보고합니다. 관제기는 그 PC의 경매 작업을 멈추고 고유 job ID를 유지한 채 정상 PC가 이어받도록 대기열에 반환합니다. 실패 PC는 `work_class=OTHER_INFO` 작업을 요청할 수 있습니다. `POST /api/collector/jobs/health`에서 정상 점검이 30~300초 간격으로 3회 확인되면 경매 작업을 자동 재개합니다. 수집기 쪽 오류·작업 클래스·복구 보고 어댑터는 별도 연결이 필요합니다.
 
 ## 429 대기·동일 IP 묶음 재개
 
