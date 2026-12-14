@@ -61,6 +61,9 @@ def init(con):
       name TEXT PRIMARY KEY, paused_at INTEGER NOT NULL, error_code TEXT NOT NULL,
       detail TEXT NOT NULL DEFAULT '', good_health_count INTEGER NOT NULL DEFAULT 0,
       last_health_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS collector_health_events (
+      event_id TEXT PRIMARY KEY, name TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
+      received_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS collector_network_limits (
       network_group TEXT PRIMARY KEY, consecutive_429 INTEGER NOT NULL DEFAULT 0,
       cooldown_until INTEGER NOT NULL DEFAULT 0, last_429_at INTEGER NOT NULL DEFAULT 0,
@@ -131,10 +134,21 @@ def worker_error(con, name, b):
         raise
 
 def report_health(con, name, b):
-    if b.get('state')!='READY' or b.get('checks_ok') is not True:
-        con.execute('UPDATE collector_pauses SET good_health_count=0,last_health_at=? WHERE name=?',(_clock(),name))
-        return {'status':'STILL_PAUSED','required_healthy_reports':3}
+    event_id=str(b.get('event_id') or '')
+    if not re.fullmatch(r'[A-Za-z0-9_.:-]{8,120}',event_id):
+        raise ValueError('stable health event_id required')
+    payload=json.dumps({'state':b.get('state'),'checks_ok':b.get('checks_ok')},sort_keys=True,separators=(',',':'))
+    digest=hashlib.sha256(payload.encode()).hexdigest()
+    old=con.execute('SELECT payload_sha256 FROM collector_health_events WHERE event_id=?',(event_id,)).fetchone()
+    if old:
+        if not hmac.compare_digest(old['payload_sha256'],digest):
+            raise FileExistsError('same health event_id with different content')
+        return {'status':'DUPLICATE_DELIVERY','auto_resumed':False}
     now=_clock()
+    con.execute('INSERT INTO collector_health_events VALUES (?,?,?,?)',(event_id,name,digest,now))
+    if b.get('state')!='READY' or b.get('checks_ok') is not True:
+        con.execute('UPDATE collector_pauses SET good_health_count=0,last_health_at=? WHERE name=?',(now,name))
+        return {'status':'STILL_PAUSED','required_healthy_reports':3}
     row=con.execute('SELECT good_health_count,last_health_at FROM collector_pauses WHERE name=?',(name,)).fetchone()
     if not row:
         return {'status':'ACTIVE','auto_resumed':False}
