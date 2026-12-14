@@ -160,7 +160,7 @@ def hold_source(con, name, b):
         job=_owned(con,name,b,('LEASED','ACKED'))
         if job['source_id']!=source_id:
             raise ValueError('source_id does not match leased job')
-        now=_clock(); group=_network_group(con,name)
+        now=_clock()
         con.execute('INSERT INTO central_job_events VALUES (?,?,?,?,?,?,?)',
                     (event_id,job['job_id'],name,job['lease_epoch'],'source_access_block',digest,now))
         con.execute('INSERT INTO source_holds VALUES (?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET '
@@ -170,9 +170,11 @@ def hold_source(con, name, b):
                     'VALUES(?,?,?,?,0,0) ON CONFLICT(name) DO UPDATE SET paused_at=excluded.paused_at,'
                     'error_code=excluded.error_code,detail=excluded.detail,good_health_count=0,last_health_at=0',
                     (name,now,error_code,str(b.get('detail') or '')[:160]))
-        con.execute("UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,lease_epoch=lease_epoch+1,"
-                    "route_network_group=?,updated_at=? WHERE source_id=? AND status IN ('LEASED','ACKED','PENDING')",
-                    (group,now,source_id))
+        # Stop this lease at the reporter's case boundary. Other active cases
+        # keep their lease and may finish; source_holds blocks their next claim.
+        con.execute("UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,"
+                    "lease_epoch=lease_epoch+1,route_network_group=NULL,updated_at=? WHERE job_id=?",
+                    (now,job['job_id']))
         con.commit()
         return {'status':'SOURCE_HELD','source_id':source_id,'held_by':name,
                 'stop_current_task':True,'preferred_work_class':'OTHER_INFO'}
