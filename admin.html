@@ -104,6 +104,7 @@ td,th{padding:10px 8px}
  <button data-t="calls">호출<span id="callcount"></span></button>
  <button data-t="collectors">수집기</button>
  <button data-t="auction_coverage">날짜별 경매·수신</button>
+ <button data-t="sync">서버 동기화</button>
  <button data-t="menu">메뉴(사이트)</button>
  <button data-t="routes">정해진 경로</button>
  <button data-t="ladder">AI 단계</button>
@@ -157,6 +158,14 @@ td,th{padding:10px 8px}
  <h3>법원·기일별 요약</h3><table id="covSummary"></table></div>
  <div class="card"><h3>예정 물건·자료 수신 현황</h3><table id="covItems"></table></div>
  <div class="card"><h3>공식 일정에 없는 업체 수신</h3><table id="covUnmatched"></table></div>
+</section>
+
+<section id="t_sync">
+ <div class="card"><h2>메인 서버 ↔ 관제기 동기화</h2>
+ <p class="mut">1시간 간격 이벤트 교환의 마지막 체크포인트, 전송 대기, 상대 응답, 충돌을 표시합니다. 75분 동안 양방향 확인이 없으면 지연으로 표시합니다. 이 화면의 정상 표시는 해시 확인을 마친 전송 증거를 뜻하며, 서버의 별도 DB 백업 성공을 대신하지 않습니다.</p>
+ <div id="syncState" class="row"></div>
+ <table id="syncTable"></table>
+ <button onclick="loadSyncStatus()">지금 상태 새로고침</button></div>
 </section>
 
 <section id="t_menu">
@@ -297,6 +306,7 @@ function beep(){if(!sound||!audioCtx)return;const o=audioCtx.createOscillator(),
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>tab(b.dataset.t));
 function tab(t){if(t==='performance' && T){if(!$('perfDate').value)$('perfDate').value=perfKstDay();loadAppraisalCounts();loadPerformance().catch(()=>{});loadPerformanceIncidents().catch(()=>{});}
   if(t==='auction_coverage' && T && $('login').style.display==='none')loadAuctionCoverage().catch(()=>{});
+  if(t==='sync' && T && $('login').style.display==='none')loadSyncStatus().catch(()=>{});
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
   document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id==='t_'+t));location.hash=t;}
 tab((location.hash||'#calls').slice(1).split('#')[0]||'calls');
@@ -313,6 +323,7 @@ async function load(first){
     drawSites(); drawRouteSites(); drawRoutes(); drawLadder();
   }
   drawCalls(); drawCollectors(); drawCollectorEvents(); drawOrders(); drawPrograms(); drawLogs(); drawLearning(); drawAssistants();
+  if(document.getElementById('t_sync').classList.contains('on'))loadSyncStatus().catch(()=>{});
 }
 
 /* ---------- calls ---------- */
@@ -555,6 +566,21 @@ function drawCollectorEvents(){
   }).join(''):'<tr><td colspan="7" class="mut">아직 수집기 이벤트 보고가 없습니다. 수집기에서 이벤트 전송을 지원해야 표시됩니다.</td></tr>');
 }
  
+async function loadSyncStatus(){
+ const r=await api('/api/admin/sync/status');
+ const labels={NOT_CONFIGURED:'연결 설정 없음',WAITING:'첫 동기화 대기',STALE:'75분 이상 보고 없음',
+  PENDING_OUTBOX:'전송 대기 자료 있음',CONFLICT:'충돌 검토 필요',SYNCED:'왕복 전송 확인'};
+ const cls=r.status==='SYNCED'?'ok':(r.status==='CONFLICT'?'bad':'wait');
+ $('syncState').innerHTML='<span class="pill '+cls+'">'+esc(labels[r.status]||r.status)+'</span>'+
+  '<span>상대: '+esc(r.peer_id)+'</span><span>간격: '+esc(Math.round(r.expected_interval_seconds/60))+'분</span>'+
+  '<span>대기: '+esc(r.pending_outbox)+'건</span><span>수신함: '+esc(r.inbox_events)+'건</span>'+
+  '<span>충돌: '+esc(r.conflicts)+'건</span><span>'+esc(r.last_error||'오류 없음')+'</span>';
+ const time=x=>x?ago(new Date(x*1000).toISOString()):'미확인';
+ $('syncTable').innerHTML='<tr><th>방향</th><th>마지막 확인</th><th>커서</th><th>건수</th><th>SHA-256</th></tr>'+
+  '<tr><td>관제기 → 메인 서버</td><td>'+esc(time(r.last_outbound_at))+'</td><td>'+esc(r.last_outbound_cursor)+'</td><td>'+esc(r.last_outbound_count)+'</td><td>'+esc((r.last_outbound_sha256||'-').slice(0,20))+'</td></tr>'+
+  '<tr><td>메인 서버 → 관제기</td><td>'+esc(time(r.last_inbound_at))+'</td><td>'+esc(r.last_inbound_cursor)+'</td><td>'+esc(r.last_inbound_count)+'</td><td>수신 이벤트 ID·본문 해시 대조</td></tr>';
+}
+
 async function loadAuctionCoverage(){
  const start=$('covStart'),end=$('covEnd');
  if(!start.value)start.value=perfKstDay();
