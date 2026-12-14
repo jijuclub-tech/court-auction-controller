@@ -24,6 +24,7 @@ def init(con):
       mode TEXT NOT NULL,
       windows_target TEXT NOT NULL,
       nas_relative_root TEXT NOT NULL,
+      local_source_root TEXT NOT NULL DEFAULT '',
       check_interval_seconds INTEGER NOT NULL DEFAULT 60,
       preserve_source INTEGER NOT NULL DEFAULT 1,
       hash_algorithm TEXT NOT NULL DEFAULT 'SHA-256',
@@ -52,6 +53,9 @@ def init(con):
     CREATE INDEX IF NOT EXISTS nas_transfer_hash_idx
       ON nas_transfer_receipts(sha256);
     """)
+    columns = {r["name"] for r in con.execute("PRAGMA table_info(collector_storage_policies)").fetchall()}
+    if "local_source_root" not in columns:
+        con.execute("ALTER TABLE collector_storage_policies ADD COLUMN local_source_root TEXT NOT NULL DEFAULT ''")
 
 
 def _safe_rel(value):
@@ -79,6 +83,7 @@ def _policy(row):
         "mode": row["mode"],
         "windows_target": row["windows_target"],
         "nas_relative_root": row["nas_relative_root"],
+        "local_source_root": row["local_source_root"],
         "check_interval_seconds": row["check_interval_seconds"],
         "preserve_source": bool(row["preserve_source"]),
         "hash_algorithm": row["hash_algorithm"],
@@ -98,6 +103,7 @@ def set_policy(con, body, who="manager"):
     name = str(body.get("collector") or "").strip()
     mode = str(body.get("mode") or "NAS_DIRECT_WITH_LOCAL_SPOOL").upper()
     target = str(body.get("windows_target") or "").strip()
+    source = str(body.get("local_source_root") or "").strip()
     relroot = _safe_rel(body.get("nas_relative_root"))
     if not name or len(name) > 60:
         raise ValueError("registered collector name required")
@@ -107,17 +113,23 @@ def set_policy(con, body, who="manager"):
         raise ValueError("unsupported storage policy")
     if not target or len(target) > 500 or any(ord(ch) < 32 for ch in target):
         raise ValueError("Windows NAS target required")
+    windows_absolute = len(source) > 2 and source[1] == ":" and source[2] in (chr(92), "/")
+    unc_absolute = source.startswith(chr(92) * 2)
+    if (not source or len(source) > 500 or any(ord(ch) < 32 for ch in source)
+            or not (source.startswith("/") or windows_absolute or unc_absolute)):
+        raise ValueError("absolute local source path required")
     now = int(time.time())
     con.execute("""INSERT INTO collector_storage_policies
-      (collector,mode,windows_target,nas_relative_root,check_interval_seconds,
+      (collector,mode,windows_target,local_source_root,nas_relative_root,check_interval_seconds,
        preserve_source,hash_algorithm,atomic_suffix,controller_offline_queue,updated_at,updated_by)
-      VALUES(?,?,?,?,60,1,'SHA-256','.part',1,?,?)
+      VALUES(?,?,?,?,?,60,1,'SHA-256','.part',1,?,?)
       ON CONFLICT(collector) DO UPDATE SET mode=excluded.mode,
-       windows_target=excluded.windows_target,nas_relative_root=excluded.nas_relative_root,
+       windows_target=excluded.windows_target,local_source_root=excluded.local_source_root,
+       nas_relative_root=excluded.nas_relative_root,
        check_interval_seconds=60,preserve_source=1,hash_algorithm='SHA-256',
        atomic_suffix='.part',controller_offline_queue=1,updated_at=excluded.updated_at,
        updated_by=excluded.updated_by""",
-      (name, mode, target, relroot, now, str(who)[:60]))
+      (name, mode, target, source, relroot, now, str(who)[:60]))
     return policy_for(con, name)
 
 
@@ -223,7 +235,7 @@ def verify_pending(con, limit=100):
 
 def admin_state(con):
     policies = [dict(r) for r in con.execute("""SELECT p.collector,p.mode,p.windows_target,
-      p.nas_relative_root,p.check_interval_seconds,p.updated_at,p.updated_by,
+      p.local_source_root,p.nas_relative_root,p.check_interval_seconds,p.updated_at,p.updated_by,
       COALESCE(SUM(CASE WHEN t.status='VERIFIED' THEN 1 ELSE 0 END),0) verified_count
       FROM collector_storage_policies p LEFT JOIN nas_transfer_receipts t ON t.collector=p.collector
       GROUP BY p.collector ORDER BY p.collector""")]
