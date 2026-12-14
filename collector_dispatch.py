@@ -196,9 +196,12 @@ def claim(con, name):
                 con.commit()
                 return None
             job = con.execute("""SELECT * FROM central_jobs WHERE status='PENDING'
-                AND (target_name IS NULL OR target_name=?) ORDER BY
-                CASE WHEN target_name=? THEN 0 ELSE 1 END,
-                priority DESC,created_at ASC,job_id ASC LIMIT 1""",(name,name)).fetchone()
+                AND (target_name IS NULL OR target_name=? OR EXISTS(
+                  SELECT 1 FROM collector_networks tn
+                  JOIN collector_network_limits tl ON tl.network_group=tn.network_group
+                  WHERE tn.name=central_jobs.target_name AND tl.cooldown_until>?))
+                ORDER BY CASE WHEN target_name=? THEN 0 ELSE 1 END,
+                priority DESC,created_at ASC,job_id ASC LIMIT 1""",(name,now,name)).fetchone()
             if job:
                 con.execute("UPDATE central_jobs SET status='LEASED',assignee=?,lease_epoch=lease_epoch+1,lease_until=?,updated_at=? WHERE job_id=? AND status='PENDING'",
                             (name,now+LEASE_SECONDS,now,job['job_id']))
