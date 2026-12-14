@@ -166,11 +166,11 @@ td,th{padding:10px 8px}
  <div class="card"><h2>수집기 → NAS 전송 총괄</h2>
  <p class="mut">관제기가 수집기별 NAS 저장 정책을 배포하고, 파일별 보고·SHA-256 검증·중복을 집계합니다. 수집기는 이 정책을 PC에 보관해 관제기 연결이 끊겨도 전송을 계속하고, 연결 복구 뒤 전송 원장을 다시 보냅니다. 화면의 '보고됨'은 관제기에서 NAS 파일을 직접 검증하지 못한 상태입니다.</p>
  <div class="row"><label>수집기 <select id="nasCollector" onchange="showNasPolicy()"></select></label>
- <label class="grow">Windows NAS 저장 경로 <input id="nasWindowsTarget" class="grow" value="Z:\\HDD1\\BIDGUARD\\collector2_out\\jiji_deungi\\"></label></div>
+ <label class="grow">Windows NAS 저장 경로 <input id="nasWindowsTarget" class="grow" value="Z:\HDD1\BIDGUARD\collector2_out\jiji_deungi\"></label></div>
  <div class="row"><label class="grow">관제기 검증용 NAS 상대 경로 <input id="nasRelativeRoot" class="grow" value="collector2_out/jiji_deungi"></label>
  <button class="go" onclick="saveNasPolicy()">정책 저장·배포</button>
  <button onclick="loadNasTransfer()">현황 새로고침</button>
- <button onclick="verifyNasPending()">NAS 파일 재검증</button></div>
+ <button onclick="verifyNasPending()">NAS 파일 재검증</button><button class="warn" onclick="rescanNasCollector()">선택 PC에 기존·미전송 파일 재점검</button></div>
  <div id="nasPolicyHint" class="mut">정책을 저장하면 다음 수집기 업데이트 응답에 포함됩니다. 수집기 측이 정책을 저장하고 60초 감시·재전송을 실행해야 실제 전송됩니다.</div>
  </div>
  <div class="card"><h3>전송 현황</h3><div id="nasTotals" class="row"></div>
@@ -676,6 +676,13 @@ async function saveNasPolicy(){
  await api('/api/admin/nas-transfer',{collector,windows_target,nas_relative_root,mode:'NAS_DIRECT_WITH_LOCAL_SPOOL'});
  toast('관제기 NAS 정책을 저장했습니다. 수집기는 다음 업데이트 때 받습니다.');
  await loadNasTransfer();
+}
+async function rescanNasCollector(){
+ const name=$('nasCollector').value;
+ if(!name)return toast('승인된 수집기를 먼저 선택하십시오.');
+ if(!confirm(name+' PC에 NAS 저장 폴더 전체 재점검 명령을 보냅니다.'))return;
+ await api('/api/admin/collector/control',{name,command:'NAS_RESCAN',reason:'관제기 NAS 원장 대조 및 미전송 파일 재점검'});
+ toast('재점검 명령을 대기열에 넣었습니다. 수집기가 연결되면 전달됩니다.');
 }
 async function verifyNasPending(){
  const r=await api('/api/admin/nas-transfer/verify',{});
