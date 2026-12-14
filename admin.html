@@ -607,7 +607,7 @@ async function loadAuctionCoverage(){
    const providers=Object.entries(x.provider_counts||{}).map(([k,v])=>esc(providerNames[k]||k)+' '+esc(v)).join(' · ')||'-';
    return '<tr><td>'+esc(x.sale_date)+'</td><td>'+esc(x.court_code)+'</td><td><span class="pill '+cls+'">'+esc(x.schedule_status)+'</span></td>'+
     '<td>'+esc(x.expected_count)+'</td><td>'+esc(x.received_count)+'</td><td>'+esc(x.missing_from_scan)+'</td>'+
-    '<td>'+esc(x.missing_appraisal)+'</td><td>'+esc(x.missing_registry)+'</td><td>'+providers+'</td><td>'+esc(ago(x.last_scan_at))+'</td></tr>';
+    '<td>'+esc(x.missing_appraisal)+'</td><td>'+esc(x.missing_registry)+'</td><td>'+esc(x.duplicate_receipts||0)+'</td><td>'+esc(x.conflict_receipts||0)+'</td><td>'+providers+'</td><td>'+esc(ago(x.last_scan_at))+'</td></tr>';
   }).join(''):'<tr><td colspan="12" class="mut">공식 일정 보고가 없습니다. 아직 수집하지 않은 상태와 일정이 0건인 상태를 구분해 확인해야 합니다.</td></tr>');
  $('covItems').innerHTML='<tr><th>기일</th><th>법원</th><th>사건번호</th><th>물건</th><th>물건/주소</th><th>감정평가서</th><th>등기부</th><th>다음 수집</th><th>업체 증거</th></tr>'+
   (r.items.length?r.items.map(x=>{
