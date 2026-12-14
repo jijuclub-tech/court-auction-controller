@@ -56,13 +56,11 @@ def issue(con, name, command, reason="", requested_by="manager"):
                     "VALUES(?,?,?,?,0,0) ON CONFLICT(name) DO UPDATE SET paused_at=excluded.paused_at,"
                     "error_code=excluded.error_code,detail=excluded.detail,good_health_count=0,last_health_at=0",
                     (name,now,"MANUAL_PAUSE" if command.startswith("PAUSE") else "MANUAL_STOP",reason))
-    elif command=="RESUME":
-        con.execute("DELETE FROM collector_pauses WHERE name=? AND error_code IN ('MANUAL_PAUSE','MANUAL_STOP')",(name,))
     return {"command_id":command_id,"collector":name,"command":command,"status":"PENDING"}
 
 def pull(con, name):
     rows=con.execute("SELECT command_id,command,reason,requested_at FROM collector_commands "
-                     "WHERE collector=? AND status IN ('PENDING','SENT') "
+                     "WHERE collector=? AND status IN ('PENDING','SENT','RECEIVED','DEFERRED') "
                      "ORDER BY requested_at,command_id LIMIT 8",(name,)).fetchall()
     if not rows:
         return []
@@ -79,8 +77,8 @@ def acknowledge(con, name, body):
     detail=" ".join(str(body.get("detail") or "").split())[:240]
     if not re.fullmatch(r"[a-f0-9]{32}",command_id):
         raise ValueError("command_id required")
-    if result not in ("APPLIED","REJECTED","DEFERRED"):
-        raise ValueError("result must be APPLIED, REJECTED, or DEFERRED")
+    if result not in ("RECEIVED","APPLIED","REJECTED","DEFERRED"):
+        raise ValueError("result must be RECEIVED, APPLIED, REJECTED, or DEFERRED")
     payload=json.dumps({"command_id":command_id,"collector":name,"result":result,"detail":detail},
                        ensure_ascii=False,sort_keys=True,separators=(",",":"))
     digest=hashlib.sha256(payload.encode()).hexdigest()
@@ -90,14 +88,16 @@ def acknowledge(con, name, body):
                         (command_id,name)).fetchone()
         if not row:
             raise ValueError("command not found for collector")
-        if row["ack_sha256"]:
-            if not hmac.compare_digest(row["ack_sha256"],digest):
-                raise FileExistsError("command acknowledgement conflict")
+        if row["ack_sha256"] and hmac.compare_digest(row["ack_sha256"],digest):
             con.commit()
             return {"status":"DUPLICATE_DELIVERY","command_id":command_id}
+        if row["status"] in ("APPLIED","REJECTED"):
+            raise FileExistsError("terminal command acknowledgement conflict")
         con.execute("UPDATE collector_commands SET status=?,acknowledged_at=?,result=?,ack_sha256=? "
                     "WHERE command_id=?",
                     (result,_ts(),detail,digest,command_id))
+        if row["command"]=="RESUME" and result=="APPLIED":
+            con.execute("DELETE FROM collector_pauses WHERE name=? AND error_code IN ('MANUAL_PAUSE','MANUAL_STOP')",(name,))
         con.commit()
         return {"status":result,"command_id":command_id}
     except Exception:
