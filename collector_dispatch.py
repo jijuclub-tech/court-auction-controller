@@ -64,6 +64,9 @@ def init(con):
     CREATE TABLE IF NOT EXISTS collector_health_events (
       event_id TEXT PRIMARY KEY, name TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
       received_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS source_holds (
+      source_id TEXT PRIMARY KEY, held_at INTEGER NOT NULL, held_by TEXT NOT NULL,
+      error_code TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
     CREATE TABLE IF NOT EXISTS collector_network_limits (
       network_group TEXT PRIMARY KEY, consecutive_429 INTEGER NOT NULL DEFAULT 0,
       cooldown_until INTEGER NOT NULL DEFAULT 0, last_429_at INTEGER NOT NULL DEFAULT 0,
@@ -132,6 +135,59 @@ def worker_error(con, name, b):
     except Exception:
         con.rollback()
         raise
+
+SOURCE_BLOCK_ERRORS={'HTTP_403','IP_BLOCK','CAPTCHA','AUTH_REQUIRED','MAINTENANCE','SOURCE_ACCESS_DENIED'}
+
+def hold_source(con, name, b):
+    event_id=str(b.get('event_id') or '')
+    source_id=str(b.get('source_id') or '').strip()
+    error_code=str(b.get('error_code') or '').upper()
+    if not re.fullmatch(r'[A-Za-z0-9_.:-]{8,120}',event_id):
+        raise ValueError('stable event_id required')
+    if not source_id or len(source_id)>120 or error_code not in SOURCE_BLOCK_ERRORS:
+        raise ValueError('source_id and recognized source block error required')
+    payload=json.dumps({'job_id':b.get('job_id'),'lease_epoch':b.get('lease_epoch'),
+                        'source_id':source_id,'error_code':error_code,
+                        'detail':str(b.get('detail') or '')[:160]},sort_keys=True,separators=(',',':'))
+    digest=hashlib.sha256(payload.encode()).hexdigest()
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        old=con.execute('SELECT payload_sha256 FROM central_job_events WHERE event_id=?',(event_id,)).fetchone()
+        if old:
+            if not hmac.compare_digest(old['payload_sha256'],digest):
+                raise FileExistsError('same event_id with different content')
+            con.commit()
+            return {'status':'DUPLICATE_DELIVERY','source_held':True}
+        job=_owned(con,name,b,('LEASED','ACKED'))
+        if job['source_id']!=source_id:
+            raise ValueError('source_id does not match leased job')
+        now=_clock(); group=_network_group(con,name)
+        con.execute('INSERT INTO central_job_events VALUES (?,?,?,?,?,?,?)',
+                    (event_id,job['job_id'],name,job['lease_epoch'],'source_access_block',digest,now))
+        con.execute('INSERT INTO source_holds VALUES (?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET '
+                    'held_at=excluded.held_at,held_by=excluded.held_by,error_code=excluded.error_code,detail=excluded.detail',
+                    (source_id,now,name,error_code,str(b.get('detail') or '')[:160]))
+        con.execute('INSERT INTO collector_pauses(name,paused_at,error_code,detail,good_health_count,last_health_at) '
+                    'VALUES(?,?,?,?,0,0) ON CONFLICT(name) DO UPDATE SET paused_at=excluded.paused_at,'
+                    'error_code=excluded.error_code,detail=excluded.detail,good_health_count=0,last_health_at=0',
+                    (name,now,error_code,str(b.get('detail') or '')[:160]))
+        con.execute("UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,lease_epoch=lease_epoch+1,"
+                    "route_network_group=?,updated_at=? WHERE source_id=? AND status IN ('LEASED','ACKED','PENDING')",
+                    (group,now,source_id))
+        con.commit()
+        return {'status':'SOURCE_HELD','source_id':source_id,'held_by':name,
+                'stop_current_task':True,'preferred_work_class':'OTHER_INFO'}
+    except Exception:
+        con.rollback()
+        raise
+
+def release_source(con, source_id):
+    cur=con.execute('DELETE FROM source_holds WHERE source_id=?',(source_id,))
+    if not cur.rowcount:
+        raise ValueError('source is not held')
+    con.execute("UPDATE central_jobs SET route_network_group=NULL,updated_at=? WHERE source_id=? AND status='PENDING'",
+                (_clock(),source_id))
+    return {'source_id':source_id,'released':True}
 
 def report_health(con, name, b):
     event_id=str(b.get('event_id') or '')
@@ -311,7 +367,8 @@ def claim(con, name, work_class='COURT_AUCTION'):
                 con.commit()
                 return None
             job = con.execute("""SELECT * FROM central_jobs WHERE status='PENDING'
-                AND work_class=? AND (target_name IS NULL OR target_name=?)
+                AND work_class=? AND NOT EXISTS (SELECT 1 FROM source_holds sh WHERE sh.source_id=central_jobs.source_id)
+                AND (target_name IS NULL OR target_name=?)
                 AND (route_network_group IS NULL OR route_network_group=?)
                 ORDER BY CASE WHEN target_name=? THEN 0 ELSE 1 END,
                 priority DESC,created_at ASC,job_id ASC LIMIT 1""",(work_class,name,group,name)).fetchone()
@@ -433,11 +490,11 @@ def verify(con,b):
     return {'job_id':str(b['job_id']),'status':'VERIFIED','sha256':h.hexdigest()}
 
 def route(handler, method, path, query):
-    if path not in ('/api/admin/jobs','/api/admin/jobs/reconcile','/api/admin/jobs/verify',
+    if path not in ('/api/admin/jobs','/api/admin/jobs/reconcile','/api/admin/jobs/verify','/api/admin/source-holds/release',
                     '/api/admin/collectors/network','/api/admin/collectors/resume',
                     '/api/collector/jobs/claim','/api/collector/jobs/ack',
                     '/api/collector/jobs/report','/api/collector/jobs/rate-limit',
-                    '/api/collector/jobs/worker-error','/api/collector/jobs/health'):
+                    '/api/collector/jobs/worker-error','/api/collector/jobs/health','/api/collector/jobs/source-block'):
         return False
     if path.startswith('/api/admin/'):
         if not handler._admin():
@@ -461,10 +518,12 @@ def route(handler, method, path, query):
                   COALESCE(l.last_429_at,0) last_429_at
                   FROM collector_networks n LEFT JOIN collector_network_limits l
                   ON l.network_group=n.network_group ORDER BY n.name""").fetchall()
-                paused = con.execute('SELECT name,paused_at,error_code,detail FROM collector_pauses ORDER BY paused_at DESC').fetchall()
+                paused = con.execute('SELECT name,paused_at,error_code,detail,good_health_count FROM collector_pauses ORDER BY paused_at DESC').fetchall()
+                holds = con.execute('SELECT source_id,held_at,held_by,error_code,detail FROM source_holds ORDER BY held_at DESC').fetchall()
             out = {'ok':True,'jobs':[_job(r) for r in rows],
                    'collector_networks':[dict(r) for r in networks],
-                   'paused_collectors':[dict(r) for r in paused]}
+                   'paused_collectors':[dict(r) for r in paused],
+                   'source_holds':[dict(r) for r in holds]}
         elif path == '/api/admin/jobs' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,'job':enqueue(con,handler._body())}
@@ -480,6 +539,9 @@ def route(handler, method, path, query):
         elif path == '/api/admin/collectors/resume' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,**resume_collector(con,str(handler._body().get('name') or '').strip())}
+        elif path == '/api/admin/source-holds/release' and method == 'POST':
+            with handler.db_module() as con:
+                out = {'ok':True,**release_source(con,str(handler._body().get('source_id') or '').strip())}
         elif path == '/api/collector/jobs/claim' and method == 'POST':
             with handler.db_module() as con:
                 paused=con.execute('SELECT error_code,paused_at FROM collector_pauses WHERE name=?',(name,)).fetchone()
@@ -522,6 +584,9 @@ def route(handler, method, path, query):
         elif path == '/api/collector/jobs/health' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,**report_health(con,name,body)}
+        elif path == '/api/collector/jobs/source-block' and method == 'POST':
+            with handler.db_module() as con:
+                out = {'ok':True,**hold_source(con,name,body)}
         else:
             handler._json(405,{'ok':False,'error':'method not allowed'})
             return True
