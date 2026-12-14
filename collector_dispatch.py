@@ -80,7 +80,7 @@ def _job(row):
 
 WORKER_LOCAL_ERRORS = {'PROCESS_CRASH','BROWSER_CRASH','LOCAL_STORAGE_ERROR',
                        'LOCAL_NETWORK_ERROR','UI_STALLED','OUT_OF_MEMORY',
-                       'PICO_DISCONNECTED','UNKNOWN_LOCAL_PC_ERROR'}
+                       'PICO_DISCONNECTED','LOCAL_PC_FAILURE'}
 
 def worker_error(con, name, b):
     """Pause a broken PC; only a job proven not to have contacted its source may auto-fail over."""
@@ -92,6 +92,8 @@ def worker_error(con, name, b):
         raise ValueError('error_code must identify a local PC/collector failure; source blocks use rate-limit path')
     if type(b.get('request_started')) is not bool:
         raise ValueError('request_started boolean required for failover audit')
+    if b.get('source_access_blocked') is not False:
+        raise ValueError('source access blocks must be held at the source, not failed over')
     payload=json.dumps({'job_id':b.get('job_id'),'lease_epoch':b.get('lease_epoch'),
                         'error_code':error_code,'request_started':b['request_started'],
                         'detail':str(b.get('detail') or '')[:160]},sort_keys=True,separators=(',',':'))
@@ -109,7 +111,7 @@ def worker_error(con, name, b):
         con.execute('INSERT INTO central_job_events VALUES (?,?,?,?,?,?,?)',
                     (event_id,job['job_id'],name,job['lease_epoch'],'worker_error',digest,now))
         con.execute('INSERT INTO collector_pauses(name,paused_at,error_code,detail) VALUES(?,?,?,?) '
-                    'ON CONFLICT(name) DO UPDATE SET paused_at=excluded.paused_at,error_code=excluded.error_code,detail=excluded.detail',
+                    'ON CONFLICT(name) DO UPDATE SET paused_at=excluded.paused_at,error_code=excluded.error_code,detail=excluded.detail,good_health_count=0,last_health_at=0',
                     (name,now,error_code,str(b.get('detail') or '')[:160]))
         # Unstarted queued jobs assigned to this PC can safely move to another PC.
         con.execute("UPDATE central_jobs SET target_name=NULL,route_network_group=NULL,updated_at=? "
