@@ -87,6 +87,8 @@ td,th{padding:10px 8px}
 @media(max-width:500px){.assistGrid{grid-template-columns:1fr}.assistCard{min-height:145px}body{font-size:18px}main{padding:8px}nav button{font-size:16px}}
 
 </style>
+<link rel="manifest" href="/controller-push-manifest.json">
+<meta name="theme-color" content="#183049">
 </head>
 <body>
 <div id="login"><div class="card">
@@ -99,7 +101,7 @@ td,th{padding:10px 8px}
 
 <header><b>법원경매 관제기</b><span class="st" id="hdr"></span><span style="flex:1"></span>
  <button class="sm" onclick="enableSound()" id="soundbtn">🔔 알림 소리 켜기</button>
- <button class="sm" onclick="logout()">나가기</button></header>
+ <button class="sm" onclick="enableMobilePush()">휴대폰 알림 등록</button><button class="sm" onclick="testMobilePush()">알림 시험</button><button class="sm" onclick="disableMobilePush()">알림 해제</button><button class="sm" onclick="logout()">나가기</button></header>
 <nav id="nav">
  <button data-t="calls">호출<span id="callcount"></span></button>
  <button data-t="collectors">수집기</button>
@@ -271,6 +273,21 @@ async function api(path, body, raw){
   return j;
 }
 function showLogin(m){$('login').style.display='flex';$('loginmsg').textContent=m||'';}
+
+async function enableMobilePush(){
+ try{
+ if(!isSecureContext || !('serviceWorker' in navigator) || !('PushManager' in window)) throw Error('HTTPS 및 Web Push 지원 브라우저 필요');
+ const permission=await Notification.requestPermission(); if(permission!=='granted')throw Error('알림 권한 필요');
+ const cfg=await api('/api/admin/push/config'); if(!cfg.enabled)throw Error('서버 푸시 설정 미완료');
+ await navigator.serviceWorker.register('/controller-push-sw.js'); const reg=await navigator.serviceWorker.ready;
+ let sub=await reg.pushManager.getSubscription();
+ if(!sub){const v=cfg.public_key.replace(/-/g,'+').replace(/_/g,'/');const key=Uint8Array.from(atob(v+'='.repeat((4-v.length%4)%4)),c=>c.charCodeAt(0));sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});}
+ await api('/api/admin/push/subscribe',sub.toJSON()); toast('휴대폰 알림 등록 요청 완료');
+ }catch(e){toast('알림 등록 실패: '+e.message);}
+}
+async function testMobilePush(){try{await api('/api/admin/push/test',{});toast('시험 알림 전송 대기 — 휴대폰에서 수신 확인');}catch(e){toast('시험 요청 실패: '+e.message);}}
+async function disableMobilePush(){try{const reg=await navigator.serviceWorker.getRegistration('/');const sub=reg&&await reg.pushManager.getSubscription();if(sub){await api('/api/admin/push/unsubscribe',{endpoint:sub.endpoint});await sub.unsubscribe();}toast('이 기기 알림 해제');}catch(e){toast('해제 실패: '+e.message);}}
+
 async function login(){T=$('tok').value.trim();if(!T)return;sessionStorage.setItem('ctok',T);if($('remember').checked)localStorage.setItem('ctok',T);
   try{await load(true);$('login').style.display='none';}catch(e){}}
 function logout(){sessionStorage.removeItem('ctok');localStorage.removeItem('ctok');T='';showLogin();}
