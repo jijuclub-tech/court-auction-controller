@@ -108,6 +108,15 @@ def _ack(handler,body):
         last=state["last_outbound_cursor"]
         if cursor<last:
             return handler._json(409,{"ok":False,"error":"sync cursor moved backwards","cursor":last})
+        if cursor==last:
+            empty_sha=_sha([])
+            if not (hmac.compare_digest(digest,state["last_outbound_sha256"]) or
+                    hmac.compare_digest(digest,empty_sha)):
+                return handler._json(409,{"ok":False,"error":"replayed cursor has a different batch hash","cursor":last})
+            con.execute("UPDATE sync_peer_state SET last_outbound_at=?,last_outbound_count=0,last_error='' WHERE peer_id=?",
+                        (_now(),peer))
+            return handler._json(200,{"ok":True,"peer_id":peer,"acknowledged_cursor":cursor,
+                                      "acknowledged_events":0,"batch_sha256":digest,"replayed":True})
         rows=con.execute("SELECT seq,event_id,payload_sha256 FROM sync_outbox WHERE seq>? AND seq<=? ORDER BY seq",
                          (last,cursor)).fetchall()
         actual=_sha([[r["seq"],r["event_id"],r["payload_sha256"]] for r in rows])
