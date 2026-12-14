@@ -275,14 +275,14 @@ def claim(con, name, work_class='COURT_AUCTION'):
     try:
         group=_network_group(con,name)
         limit=_cooldown(con,group)
-        if int(limit['cooldown_until'])>now:
+        if work_class=='COURT_AUCTION' and int(limit['cooldown_until'])>now:
             con.commit()
             return None
         # Expired work requires reconciliation, never blind duplicate allocation.
         con.execute("UPDATE central_jobs SET status='REVIEW',updated_at=? WHERE status IN ('LEASED','ACKED') AND lease_until<=?",
                     (now,now))
-        own = con.execute("""SELECT * FROM central_jobs WHERE assignee=?
-          AND status IN ('LEASED','ACKED') AND lease_until>? ORDER BY created_at LIMIT 1""",(name,now)).fetchone()
+        own = con.execute("""SELECT * FROM central_jobs WHERE assignee=? AND work_class=?
+          AND status IN ('LEASED','ACKED') AND lease_until>? ORDER BY created_at LIMIT 1""",(name,work_class,now)).fetchone()
         if own:
             result = _job(own)
         else:
