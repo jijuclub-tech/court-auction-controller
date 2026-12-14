@@ -206,9 +206,11 @@ def report_health(con, name, b):
     if b.get('state')!='READY' or b.get('checks_ok') is not True:
         con.execute('UPDATE collector_pauses SET good_health_count=0,last_health_at=? WHERE name=?',(now,name))
         return {'status':'STILL_PAUSED','required_healthy_reports':3}
-    row=con.execute('SELECT good_health_count,last_health_at FROM collector_pauses WHERE name=?',(name,)).fetchone()
+    row=con.execute('SELECT good_health_count,last_health_at,error_code FROM collector_pauses WHERE name=?',(name,)).fetchone()
     if not row:
         return {'status':'ACTIVE','auto_resumed':False}
+    if row['error_code'] in ('MANUAL_PAUSE','MANUAL_STOP'):
+        return {'status':'MANUAL_HOLD','auto_resumed':False}
     last=int(row['last_health_at'] or 0)
     if last and now-last<30:
         return {'status':'HEALTH_SAMPLE_TOO_SOON','auto_resumed':False,'retry_after_seconds':30-(now-last)}
