@@ -311,7 +311,7 @@ let T = sessionStorage.getItem('ctok') || localStorage.getItem('ctok') || '';
 let S = null;                 // last state
 let W = null;                 // working copy {sites, routes, ladder}
 let dirty = false, seen = new Set(), sound = false, audioCtx = null;
-const picks = {};
+const picks = {}; let NP = [];
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(t){const e=$('toast');e.textContent=t;e.style.display='block';clearTimeout(e._t);e._t=setTimeout(()=>e.style.display='none',3500);}
@@ -636,6 +636,7 @@ function drawCollectorEvents(){
  
 async function loadNasTransfer(){
  const r=await api('/api/admin/nas-transfer');
+ NP=r.policies||[];
  const sel=$('nasCollector'), old=sel.value;
  const names=(S.collectors||[]).filter(c=>c.status==='approved').map(c=>c.name);
  sel.innerHTML=names.map(n=>'<option value="'+esc(n)+'">'+esc(n)+'</option>').join('');
@@ -662,11 +663,11 @@ async function loadNasTransfer(){
    '<tr><td colspan="9" class="mut">수집기 전송 보고가 없습니다. 오프라인 동안 쌓인 전송 원장은 재연결 후 일괄 재전송해야 표시됩니다.</td></tr>');
 }
 function showNasPolicy(r){
- const policies=r&&r.policies?r.policies:(S&&S.nas_transfer&&S.nas_transfer.policies)||[];
+ const policies=r&&r.policies?r.policies:NP;
  const p=policies.find(x=>x.collector===$('nasCollector').value);
  if(p){$('nasWindowsTarget').value=p.windows_target;$('nasRelativeRoot').value=p.nas_relative_root;
   $('nasPolicyHint').textContent='저장됨: '+p.collector+' · 60초 검사 · 관제기 연결 중단 시 로컬 대기열 사용 · 원본 보존 · .part 복사 후 SHA-256 확인';}
- else{$('nasPolicyHint').textContent='아직 정책이 없습니다. 목적지와 검증용 상대 경로를 확인하고 정책 저장·배포를 누르십시오.';}
+ else{const n=$('nasCollector').value;if(/(^|[^0-9])2([^0-9]|$)|2호|collector[-_ ]?2/i.test(n)){ $('nasWindowsTarget').value='Z:\\HDD1\\BIDGUARD\\collector2_out\\jiji_deungi\\'; $('nasRelativeRoot').value='collector2_out/jiji_deungi'; }else{$('nasWindowsTarget').value='';$('nasRelativeRoot').value='';} $('nasPolicyHint').textContent='아직 정책이 없습니다. 선택한 PC의 실제 NAS 목적지를 확인한 뒤 저장하십시오.';}
 }
 async function saveNasPolicy(){
  const collector=$('nasCollector').value;
