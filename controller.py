@@ -48,9 +48,10 @@ import performance
 import site_map_ingest
 import collector_dispatch
 import auction_coverage
+import server_sync
 import collector_key_wallet_T_v0_2 as device_keys
 
-VERSION = "S-0.1.3-CONTROL+T-v0.3-TELEMETRY"
+VERSION = "S-0.1.4-CONTROL+T-v0.4-COVERAGE-SYNC"
 DATA = Path(os.environ.get("CONTROLLER_DATA", "controller_data"))
 DB_PATH = DATA / "controller.db"
 SHOTS = DATA / "shots"
@@ -136,6 +137,7 @@ def init():
         performance.init(con)
         site_map_ingest.init(con, DATA)
         collector_dispatch.init(con)
+        server_sync.init(con)
         auction_coverage.init(con)
         device_keys.init_schema(con)
 
@@ -297,6 +299,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         p, q = u.path.rstrip("/") or "/", {k: v[0] for k, v in parse_qs(u.query).items()}
         if site_map_ingest.route(self, method, p, q):
+            return
+        if server_sync.route(self, method, p, q):
             return
         if auction_coverage.route(self, method, p, q):
             return
