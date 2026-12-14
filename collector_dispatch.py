@@ -119,18 +119,17 @@ def worker_error(con, name, b):
         con.execute('INSERT INTO collector_pauses(name,paused_at,error_code,detail) VALUES(?,?,?,?) '
                     'ON CONFLICT(name) DO UPDATE SET paused_at=excluded.paused_at,error_code=excluded.error_code,detail=excluded.detail,good_health_count=0,last_health_at=0',
                     (name,now,error_code,str(b.get('detail') or '')[:160]))
-        # Unstarted queued jobs assigned to this PC can safely move to another PC.
+        # Return every unfinished lease from this failed PC to the shared
+        # queue; stable job IDs and a new lease epoch prevent double ownership.
         con.execute("UPDATE central_jobs SET target_name=NULL,route_network_group=NULL,updated_at=? "
                     "WHERE status='PENDING' AND target_name=?",(now,name))
-        # Reassign the same unique job to a healthy PC. The lease epoch is
-        # advanced so the stopped PC cannot later commit a stale result.
-        status='PENDING'
-        con.execute("UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,"
-                    "lease_epoch=lease_epoch+1,target_name=NULL,route_network_group=NULL,updated_at=? WHERE job_id=?",
-                    (now,job['job_id']))
+        active=con.execute("UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,"
+                    "lease_epoch=lease_epoch+1,target_name=NULL,route_network_group=NULL,updated_at=? "
+                    "WHERE assignee=? AND status IN ('LEASED','ACKED')",(now,name))
         con.commit()
-        return {'status':status,'job_id':job['job_id'],'worker_paused':True,
-                'stop_current_task':True,'preferred_work_class':'OTHER_INFO','reassigned':True,
+        return {'status':'PENDING','job_id':job['job_id'],'worker_paused':True,
+                'stop_current_task':True,'preferred_work_class':'OTHER_INFO',
+                'reassigned':True,'reassigned_jobs':active.rowcount,
                 'request_started':b['request_started'],'reason':'LOCAL_FAILURE_FAILOVER'}
     except Exception:
         con.rollback()
