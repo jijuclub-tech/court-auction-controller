@@ -80,7 +80,7 @@
 
 요청에는 `event_id`, `job_id`, `lease_epoch`, `error_code`, `request_started`, `source_access_blocked=false`를 보냅니다. `event_id`는 재전송 때 유지합니다. 정상 PC가 새 lease를 받으면 lease epoch가 바뀌어 이전 PC의 늦은 결과 제출은 거절됩니다. 작업 큐는 `work_class=COURT_AUCTION`과 `work_class=OTHER_INFO`를 구분합니다.
 
-`POST /api/collector/jobs/worker-error`는 `PROCESS_CRASH`, `BROWSER_CRASH`, `LOCAL_STORAGE_ERROR`, `LOCAL_NETWORK_ERROR`, `UI_STALLED`, `OUT_OF_MEMORY`, `PICO_DISCONNECTED`, `LOCAL_PC_FAILURE` 등 PC·수집기 자체 오류를 보고합니다. 관제기는 해당 PC의 법원 경매 작업 배정을 멈추고, 동일 작업 ID를 대기열에 되돌려 정상 PC가 이어받게 합니다. lease epoch를 올려 멈춘 PC의 늦은 응답이 새 결과를 덮지 못하게 합니다. 해당 PC는 `work_class=OTHER_INFO` 작업을 받을 수 있습니다. 관리자 화면에서 오류와 복구 확인을 볼 수 있습니다.
+`POST /api/collector/jobs/worker-error`는 `PROCESS_CRASH`, `BROWSER_CRASH`, `LOCAL_STORAGE_ERROR`, `LOCAL_NETWORK_ERROR`, `UI_STALLED`, `OUT_OF_MEMORY`, `PICO_DISCONNECTED`, `LOCAL_PC_FAILURE` 등 PC·수집기 자체 오류를 보고합니다. 관제기는 해당 PC의 법원 경매 작업 배정을 멈추고, 동일 작업 ID를 대기열에 되돌려 정상 PC가 이어받게 합니다. lease epoch를 올려 멈춘 PC의 늦은 응답이 새 결과를 덮지 못하게 합니다. 해당 PC는 `work_class=OTHER_INFO` 작업을 받을 수 있습니다. 반복 429로 30분 쉬는 묶음도 `OTHER_INFO` 작업은 계속 요청할 수 있습니다. 관리자 화면에서 오류와 복구 확인을 볼 수 있습니다.
 
 재개는 `POST /api/collector/jobs/health`에 고유 `event_id`, `state=READY`, `checks_ok=true` 보고가 30~300초 간격으로 3회 연속 들어오면 자동 처리합니다. 운영자는 관리자 재개도 할 수 있습니다. 수집기 러너가 이 API를 부르고 실제 다른 정보 작업을 처리하도록 잇는 어댑터는 별도 현장 연결 전까지 가동되지 않습니다.
 
