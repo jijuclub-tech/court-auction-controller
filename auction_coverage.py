@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import server_sync
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 
@@ -181,6 +182,15 @@ def ingest_schedule(handler, body):
                run_id if complete else "",1 if complete else 0))
             con.execute("INSERT INTO auction_schedule_observations VALUES(?,?,?,?)",
                         (name,run_id,key,row_hashes[key]))
+            server_sync.enqueue(con,"auction_schedule_item",key,{
+                "source_id":OFFICIAL_SOURCE,"court_code":row["court_code"],
+                "case_number":row["case_no"],"item_number":row["item_no"],
+                "item_number_explicit":True,"sale_date":sale_date,
+                "appraisal_price":row["appraisal_price"],"min_price":row["min_price"],
+                "status_display":row["court_status"],"status_confirmed":bool(row["court_status"]),
+                "observed_at":at,"run_id":run_id,"scan_status":status,
+                "expected_count":expected,"page_count":page_count,"completed_pages":completed_pages
+            })
         for conflict in conflicts:
             con.execute("INSERT INTO auction_schedule_conflicts VALUES(?,?,?,?,?,?)",
                         (name,run_id,conflict["auction_key"],conflict["sha256"],
@@ -251,6 +261,13 @@ def ingest_receipt(handler, body):
            sha256,size_bytes,duplicate_of,conflict_with,observed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
           (name,event_id,source,key,court,case_no,item_no,sale_date,doc_type,result,sha or "",size,
            duplicate_of,conflict_with,at))
+        server_sync.enqueue(con,"auction_document_receipt",key,{
+            "source_id":source,"event_id":event_id,"court_code":court,
+            "case_number":case_no,"item_number":item_no,"sale_date":sale_date,
+            "doc_type":doc_type,"result":result,"sha256":sha or "",
+            "size_bytes":size,"duplicate_of":duplicate_of,
+            "conflict_with":conflict_with,"observed_at":at
+        })
         con.commit()
     return handler._json(200,{"ok":True,"status":result.upper(),"auction_key":key,
                               "duplicate_of":duplicate_of or None,"conflict_with":conflict_with or None})
