@@ -437,8 +437,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"ok":False,"error":"collector name required"})
         def clean(value, limit):
             value=" ".join(str(value or "").split())
-            value=re.sub(r"(?i)(password|passwd|token|authorization|cookie|api[_-]?key)(\\s*[:=]\\s*)[^\\s,;]+",
-                         r"\\1\\2[REDACTED]",value)
+            value=re.sub(r"(?i)(password|passwd|token|authorization|cookie|api[_-]?key)(\s*[:=]\s*)[^\s,;]+",
+                         r"\1\2[REDACTED]",value)
             return value[:limit]
         state=clean(b.get("state"),32).lower()
         safe={"state":state,"version":clean(b.get("version"),40),
