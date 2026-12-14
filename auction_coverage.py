@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 from datetime import datetime, date, timedelta
+from zoneinfo import ZoneInfo
 
 OFFICIAL_SOURCE = "court_official"
 PROVIDERS = {"jiji_auction", "auctionone", "doin", "myauction", "yoittang"}
@@ -20,7 +21,7 @@ def init(con):
       collector TEXT NOT NULL, run_id TEXT NOT NULL, source_id TEXT NOT NULL,
       court_code TEXT NOT NULL, sale_date TEXT NOT NULL, started_at TEXT NOT NULL,
       finished_at TEXT NOT NULL, page_count INTEGER NOT NULL, completed_pages INTEGER NOT NULL,
-      expected_count INTEGER NOT NULL, unique_count INTEGER NOT NULL, duplicate_count INTEGER NOT NULL,
+      expected_count INTEGER NOT NULL, unique_count INTEGER NOT NULL, duplicate_count INTEGER NOT NULL, conflict_count INTEGER NOT NULL,
       status TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
       PRIMARY KEY(collector,run_id));
     CREATE INDEX IF NOT EXISTS auction_runs_date_idx
@@ -38,6 +39,10 @@ def init(con):
     CREATE TABLE IF NOT EXISTS auction_schedule_observations (
       collector TEXT NOT NULL, run_id TEXT NOT NULL, auction_key TEXT NOT NULL,
       row_sha256 TEXT NOT NULL, PRIMARY KEY(collector,run_id,auction_key));
+    CREATE TABLE IF NOT EXISTS auction_schedule_conflicts (
+      collector TEXT NOT NULL, run_id TEXT NOT NULL, auction_key TEXT NOT NULL,
+      conflicting_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL, recorded_at TEXT NOT NULL,
+      PRIMARY KEY(collector,run_id,auction_key,conflicting_sha256));
     CREATE TABLE IF NOT EXISTS auction_document_receipts (
       collector TEXT NOT NULL, event_id TEXT NOT NULL, source_id TEXT NOT NULL,
       auction_key TEXT NOT NULL, court_code TEXT NOT NULL, case_no TEXT NOT NULL,
@@ -62,6 +67,12 @@ def _sale_date(value):
         raise ValueError("sale_date must use YYYY-MM-DD")
     return value
 
+def _key_text(value, field, limit):
+    value=" ".join(str(value or "").split())
+    if not value or len(value)>limit:
+        raise ValueError(field+" required and must be at most "+str(limit)+" characters")
+    return value
+
 
 def _auction_key(court, case_no, item_no, sale_date, round_no):
     normalized = [court, case_no, item_no, sale_date, round_no]
@@ -72,14 +83,12 @@ def _auction_key(court, case_no, item_no, sale_date, round_no):
 def _item(row, court, sale_date):
     if not isinstance(row, dict):
         raise ValueError("schedule item must be an object")
-    court_code = _text(row.get("court_code") or court, 80)
-    case_no = _text(row.get("case_no"), 90)
-    item_no = _text(row.get("item_no"), 30)
-    round_no = _text(row.get("round_no"), 20)
-    if not court_code or not case_no or not item_no:
-        raise ValueError("court_code, case_no and explicit item_no are required")
-    if any(len(x) > lim for x, lim in ((court_code,80),(case_no,90),(item_no,30),(round_no,20))):
-        raise ValueError("auction key field too long")
+    court_code = _key_text(row.get("court_code") or court,"court_code",80)
+    case_no = _key_text(row.get("case_no"),"case_no",90)
+    item_no = _key_text(row.get("item_no"),"item_no",30)
+    round_no = " ".join(str(row.get("round_no") or "").split())
+    if len(round_no)>20:
+        raise ValueError("round_no too long")
     return {
         "court_code": court_code, "case_no": case_no, "item_no": item_no,
         "sale_date": sale_date, "round_no": round_no,
@@ -110,23 +119,30 @@ def ingest_schedule(handler, body):
     parsed = [_item(row, court, sale_date) for row in rows]
     by_key = {}
     duplicate_rows = 0
+    conflict_rows = 0
+    conflicts = []
     row_hashes = {}
     for row in parsed:
         key = _auction_key(row["court_code"], row["case_no"], row["item_no"], sale_date, row["round_no"])
         canon = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         rh = hashlib.sha256(canon.encode()).hexdigest()
         if key in by_key:
-            duplicate_rows += 1
+            if row_hashes[key] == rh:
+                duplicate_rows += 1
+            else:
+                conflict_rows += 1
+                conflicts.append({"auction_key":key,"sha256":rh,"row":row})
             continue
         by_key[key] = row
         row_hashes[key] = rh
     digest_payload = {"court_code":court,"sale_date":sale_date,"page_count":page_count,
                       "completed_pages":completed_pages,"expected_count":expected,
-                      "items":[[k,row_hashes[k]] for k in sorted(row_hashes)]}
+                      "items":[[k,row_hashes[k]] for k in sorted(row_hashes)],
+                      "conflicts":[[x["auction_key"],x["sha256"]] for x in conflicts]}
     payload_hash = hashlib.sha256(json.dumps(digest_payload, sort_keys=True,
                                                separators=(",", ":")).encode()).hexdigest()
-    complete = completed_pages == page_count and len(by_key) == expected
-    status = "COMPLETE" if complete else "PARTIAL"
+    complete = completed_pages == page_count and len(by_key) == expected and conflict_rows == 0
+    status = "CONFLICT" if conflict_rows else ("COMPLETE" if complete else "PARTIAL")
     with handler.db_module() as con:
         if handler._collector_ok(con, name) is None:
             return handler._json(403, {"ok":False,"error":"approved collector token required"})
@@ -142,10 +158,10 @@ def ingest_schedule(handler, body):
         at = datetime.utcnow().replace(microsecond=0).isoformat()+"Z"
         con.execute("""INSERT INTO auction_schedule_runs
           (collector,run_id,source_id,court_code,sale_date,started_at,finished_at,page_count,completed_pages,
-           expected_count,unique_count,duplicate_count,status,payload_sha256)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           expected_count,unique_count,duplicate_count,conflict_count,status,payload_sha256)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
           (name,run_id,OFFICIAL_SOURCE,court,sale_date,_text(body.get("started_at"),40) or at,at,
-           page_count,completed_pages,expected,len(by_key),duplicate_rows,status,payload_hash))
+           page_count,completed_pages,expected,len(by_key),duplicate_rows,conflict_rows,status,payload_hash))
         if complete:
             con.execute("""UPDATE auction_schedule_items SET presence='NOT_SEEN_IN_LATEST_COMPLETE_SCAN'
               WHERE court_code=? AND sale_date=?""",(court,sale_date))
@@ -165,11 +181,15 @@ def ingest_schedule(handler, body):
                run_id if complete else "",1 if complete else 0))
             con.execute("INSERT INTO auction_schedule_observations VALUES(?,?,?,?)",
                         (name,run_id,key,row_hashes[key]))
+        for conflict in conflicts:
+            con.execute("INSERT INTO auction_schedule_conflicts VALUES(?,?,?,?,?,?)",
+                        (name,run_id,conflict["auction_key"],conflict["sha256"],
+                         json.dumps(conflict["row"],ensure_ascii=False,sort_keys=True),at))
         con.commit()
     return handler._json(200, {"ok":True,"run_id":run_id,"status":status,
                                "expected_count":expected,"received_unique":len(by_key),
                                "missing_count":max(0,expected-len(by_key)),
-                               "duplicate_rows":duplicate_rows})
+                               "duplicate_rows":duplicate_rows,"conflict_rows":conflict_rows})
 
 
 def ingest_receipt(handler, body):
@@ -177,9 +197,9 @@ def ingest_receipt(handler, body):
     event_id = str(body.get("event_id") or "").strip()
     source = str(body.get("source_id") or "").strip()
     doc_type = str(body.get("doc_type") or "").strip()
-    court = _text(body.get("court_code"), 80)
-    case_no = _text(body.get("case_no"), 90)
-    item_no = _text(body.get("item_no"), 30)
+    court = _key_text(body.get("court_code"),"court_code",80) if body.get("court_code") else ""
+    case_no = _key_text(body.get("case_no"),"case_no",90)
+    item_no = _key_text(body.get("item_no"),"item_no",30)
     sale_date = _sale_date(body.get("sale_date"))
     result = str(body.get("result") or "").strip().lower()
     sha = str(body.get("sha256") or "").lower()
@@ -229,8 +249,9 @@ def ingest_receipt(handler, body):
 
 
 def coverage(handler, query):
-    start=query.get("start") or date.today().isoformat()
-    end=query.get("end") or (date.today()+timedelta(days=14)).isoformat()
+    today=datetime.now(ZoneInfo("Asia/Seoul")).date()
+    start=query.get("start") or today.isoformat()
+    end=query.get("end") or (today+timedelta(days=14)).isoformat()
     start=_sale_date(start); end=_sale_date(end)
     if end < start or (date.fromisoformat(end)-date.fromisoformat(start)).days > 90:
         raise ValueError("date range must be 0..90 days")
@@ -259,14 +280,14 @@ def coverage(handler, query):
             for d in doc_map.get(x["auction_key"],[]):
                 providers[d["source_id"]]=providers.get(d["source_id"],0)+1
                 duplicate_count+=1 if d["result"]=="duplicate" else 0
-        observed=con.execute("SELECT COUNT(*) AS n FROM auction_schedule_observations WHERE collector=? AND run_id=?",
-                             (run["collector"],run["run_id"])).fetchone()["n"] if False else run["unique_count"]
+        observed=run["unique_count"]
         summary.append({"sale_date":sale,"court_code":court,"collector":run["collector"],
           "latest_run_id":run["run_id"],"schedule_status":run["status"],"expected_count":run["expected_count"],
           "received_count":observed,"missing_from_scan":max(0,run["expected_count"]-observed),
           "not_seen_after_complete_scan":sum(x["presence"]!="SCHEDULED" for x in court_items),
           "missing_appraisal":missing_appraisal,"missing_registry":missing_registry,
           "duplicate_receipts":duplicate_count,"provider_counts":providers,"last_scan_at":run["finished_at"]})
+    scheduled_keys={x["auction_key"] for x in items}
     item_rows=[]
     for x in items[:5000]:
         if x["presence"]!="SCHEDULED":
@@ -286,7 +307,7 @@ def coverage(handler, query):
                              "unmatched_receipts":[{"court_code":d["court_code"],"case_no":d["case_no"],
                              "item_no":d["item_no"],"sale_date":d["sale_date"],"source_id":d["source_id"],
                              "doc_type":d["doc_type"],"result":d["result"]} for d in docs
-                             if not any(x["auction_key"]==d["auction_key"] for x in items)][:300]})
+                             if d["auction_key"] not in scheduled_keys][:300]})
 
 
 def route(handler, method, path, query):
