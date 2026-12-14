@@ -165,6 +165,7 @@ td,th{padding:10px 8px}
  <p class="mut">1시간 간격 이벤트 교환의 마지막 체크포인트, 전송 대기, 상대 응답, 충돌을 표시합니다. 75분 동안 양방향 확인이 없으면 지연으로 표시합니다. 이 화면의 정상 표시는 해시 확인을 마친 전송 증거를 뜻하며, 서버의 별도 DB 백업 성공을 대신하지 않습니다.</p>
  <div id="syncState" class="row"></div>
  <table id="syncTable"></table>
+ <h3>메인 서버에서 받은 최근 사건 변경</h3><table id="serverSyncEvents"></table>
  <button onclick="loadSyncStatus()">지금 상태 새로고침</button></div>
 </section>
 
@@ -580,6 +581,15 @@ async function loadSyncStatus(){
   '<tr><td>관제기 → 메인 서버</td><td>'+esc(time(r.last_outbound_at))+'</td><td>'+esc(r.last_outbound_cursor)+'</td><td>'+esc(r.last_outbound_count)+'</td><td>'+esc((r.last_outbound_sha256||'-').slice(0,20))+'</td></tr>'+
   '<tr><td>메인 서버 → 관제기</td><td>'+esc(time(r.last_inbound_at))+'</td><td>'+esc(r.last_inbound_cursor)+'</td><td>'+esc(r.last_inbound_count)+'</td><td>수신 이벤트 ID·본문 해시 대조</td></tr>'+
   (r.server_manifest?'<tr><td>메인 서버 원장 표식</td><td>'+esc(time(r.server_manifest.generated_at?Date.parse(r.server_manifest.generated_at)/1000:null))+'</td><td>'+esc(r.server_manifest.server_event_cursor)+'</td><td>'+esc(r.server_manifest.case_count)+'건 · '+esc(r.server_manifest.fact_count)+'항목</td><td>'+esc((r.server_manifest.business_hash||'-').slice(0,20))+'</td></tr>':'');
+ const events=(r.server_events||[]).filter(e=>e.event_type==='auction_fact_event');
+ $('serverSyncEvents').innerHTML='<tr><th>받은 시각</th><th>법원·사건·물건</th><th>변경</th><th>이전 → 이후</th><th>이벤트 해시</th></tr>'+
+  (events.length?events.slice(0,30).map(e=>{
+   const p=e.payload||{},key=[p.court_code,p.case_number,p.item_number].filter(Boolean).join(' · ');
+   return '<tr><td>'+esc(time(e.received_at))+'</td><td>'+esc(key||e.entity_key)+'</td>'+
+    '<td>'+esc([p.kind,p.field,p.source_id].filter(Boolean).join(' · '))+'</td>'+
+    '<td>'+esc(p.old_value||'—')+' → '+esc(p.new_value||'—')+'</td>'+
+    '<td>'+esc((e.payload_sha256||'').slice(0,20))+'</td></tr>';
+  }).join(''):'<tr><td colspan="5" class="mut">메인 서버 사건 변경 이벤트가 아직 없습니다.</td></tr>');
 }
 
 async function loadAuctionCoverage(){
