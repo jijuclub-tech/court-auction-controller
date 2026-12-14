@@ -59,7 +59,8 @@ def init(con):
       name TEXT PRIMARY KEY, network_group TEXT NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS collector_pauses (
       name TEXT PRIMARY KEY, paused_at INTEGER NOT NULL, error_code TEXT NOT NULL,
-      detail TEXT NOT NULL DEFAULT '');
+      detail TEXT NOT NULL DEFAULT '', good_health_count INTEGER NOT NULL DEFAULT 0,
+      last_health_at INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS collector_network_limits (
       network_group TEXT PRIMARY KEY, consecutive_429 INTEGER NOT NULL DEFAULT 0,
       cooldown_until INTEGER NOT NULL DEFAULT 0, last_429_at INTEGER NOT NULL DEFAULT 0,
@@ -128,6 +129,24 @@ def worker_error(con, name, b):
     except Exception:
         con.rollback()
         raise
+
+def report_health(con, name, b):
+    if b.get('state')!='READY' or b.get('checks_ok') is not True:
+        con.execute('UPDATE collector_pauses SET good_health_count=0,last_health_at=? WHERE name=?',(_clock(),name))
+        return {'status':'STILL_PAUSED','required_healthy_reports':3}
+    now=_clock()
+    row=con.execute('SELECT good_health_count,last_health_at FROM collector_pauses WHERE name=?',(name,)).fetchone()
+    if not row:
+        return {'status':'ACTIVE','auto_resumed':False}
+    last=int(row['last_health_at'] or 0)
+    if last and now-last<30:
+        return {'status':'HEALTH_SAMPLE_TOO_SOON','auto_resumed':False,'retry_after_seconds':30-(now-last)}
+    count=int(row['good_health_count'])+1 if not last or now-last<=300 else 1
+    if count>=3:
+        con.execute('DELETE FROM collector_pauses WHERE name=?',(name,))
+        return {'status':'AUTO_RESUMED','auto_resumed':True,'healthy_reports':count}
+    con.execute('UPDATE collector_pauses SET good_health_count=?,last_health_at=? WHERE name=?',(count,now,name))
+    return {'status':'RECOVERY_CHECK','auto_resumed':False,'healthy_reports':count,'required_healthy_reports':3}
 
 def resume_collector(con, name):
     cur=con.execute('DELETE FROM collector_pauses WHERE name=?',(name,))
@@ -404,7 +423,7 @@ def route(handler, method, path, query):
                     '/api/admin/collectors/network','/api/admin/collectors/resume',
                     '/api/collector/jobs/claim','/api/collector/jobs/ack',
                     '/api/collector/jobs/report','/api/collector/jobs/rate-limit',
-                    '/api/collector/jobs/worker-error'):
+                    '/api/collector/jobs/worker-error','/api/collector/jobs/health'):
         return False
     if path.startswith('/api/admin/'):
         if not handler._admin():
@@ -486,6 +505,9 @@ def route(handler, method, path, query):
         elif path == '/api/collector/jobs/worker-error' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,**worker_error(con,name,body)}
+        elif path == '/api/collector/jobs/health' and method == 'POST':
+            with handler.db_module() as con:
+                out = {'ok':True,**report_health(con,name,body)}
         else:
             handler._json(405,{'ok':False,'error':'method not allowed'})
             return True
