@@ -413,14 +413,14 @@ function drawCollectors(){
     const recent=(S.collector_commands||[]).filter(x=>x.collector===c.name).slice(0,2);
     const recentCommand=recent.length?recent.map(x=>esc(x.command)+' · '+esc(x.status)+' · '+esc(ago(new Date(x.requested_at*1000).toISOString()))).join('<br>'):'명령 기록 없음';
     const buttons=c.status==='approved'
-      ? '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\\'PAUSE_AT_CASE_BOUNDARY\\')">멈춤(사건 후)</button>'+
-        '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\\'RESUME\\')">재개</button>'+
-        '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\\'STOP_AT_CASE_BOUNDARY\\')">종료(사건 후)</button>'+
-        '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\\'REPORT_NOW\\')">즉시 보고</button>'
+      ? '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\'PAUSE_AT_CASE_BOUNDARY\')">멈춤(사건 후)</button>'+
+        '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\'RESUME\')">재개</button>'+
+        '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\'STOP_AT_CASE_BOUNDARY\')">종료(사건 후)</button>'+
+        '<button class="sm" data-n="'+esc(c.name)+'" onclick="sendCollectorCommand(this.dataset.n,\'REPORT_NOW\')">즉시 보고</button>'
       : '';
     const approval=c.status!=='approved'
-      ? '<button class="go sm" data-n="'+esc(c.name)+'" onclick="setCol(this.dataset.n,\\'approved\\')">승인</button>'
-      : '<button class="sm" data-n="'+esc(c.name)+'" onclick="setCol(this.dataset.n,\\'blocked\\')">차단</button>';
+      ? '<button class="go sm" data-n="'+esc(c.name)+'" onclick="setCol(this.dataset.n,\'approved\')">승인</button>'
+      : '<button class="sm" data-n="'+esc(c.name)+'" onclick="setCol(this.dataset.n,\'blocked\')">차단</button>';
     return '<div class="card"><div class="row"><b>'+esc(c.name)+'</b> '+pill+
       '<span class="pill">'+(c.type==='supply'?'보급형':'관제형')+'</span>'+
       '<span class="mut">마지막 '+esc(ago(c.last_seen))+' · '+esc(c.version||'')+'</span></div>'+
