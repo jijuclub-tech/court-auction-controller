@@ -49,7 +49,7 @@ import site_map_ingest
 import collector_dispatch
 import collector_key_wallet_T_v0_2 as device_keys
 
-VERSION = "S-0.1.2-CONTROL+T-v0.2-KEYS"
+VERSION = "S-0.1.3-CONTROL+T-v0.3-TELEMETRY"
 DATA = Path(os.environ.get("CONTROLLER_DATA", "controller_data"))
 DB_PATH = DATA / "controller.db"
 SHOTS = DATA / "shots"
@@ -99,6 +99,15 @@ CREATE TABLE IF NOT EXISTS programs (
   created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, who TEXT NOT NULL, what TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS collector_events (
+  name TEXT NOT NULL, event_id TEXT NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
+  file_name TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL DEFAULT '', size_bytes INTEGER,
+  court_id TEXT NOT NULL DEFAULT '', case_no TEXT NOT NULL DEFAULT '',
+  error_code TEXT NOT NULL DEFAULT '', error_summary TEXT NOT NULL DEFAULT '',
+  payload_sha256 TEXT NOT NULL, needs_grok INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(name,event_id));
+CREATE INDEX IF NOT EXISTS collector_events_at_idx ON collector_events(at DESC);
 """
 
 DEFAULT_POLICY = {"goal": "법원경매 자료를 천천히·꾸준히 수집", "collector_nodes": []}
@@ -325,6 +334,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._report(self._body())
         if p == "/api/collector/heartbeat" and method == "POST":
             return self._heartbeat(self._body())
+        if p == "/api/collector/event" and method == "POST":
+            return self._collector_event(self._body())
         if p == "/api/collector/updates" and method == "GET":
             return self._updates(q)
         if p.startswith("/api/collector/update_file/") and method == "GET":
@@ -419,6 +430,86 @@ class Handler(BaseHTTPRequestHandler):
             con.execute("INSERT INTO heartbeats(name,at,state) VALUES(?,?,?)", (name, now(), st))
             cap(con)
         return self._json(200, {"ok": True})
+
+    def _collector_event(self, b):
+        """Accept small, idempotent collector telemetry; never persist raw bodies or paths."""
+        name = str(b.get("name") or "").strip()
+        event_id = str(b.get("event_id") or "").strip()
+        kind = str(b.get("kind") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,120}", event_id):
+            raise ValueError("event_id required (8..120 safe characters)")
+        if kind not in ("status", "file_transfer", "error", "version"):
+            raise ValueError("unsupported event kind")
+        state = str(b.get("state") or "").strip().lower()
+        if state and state not in ("running", "idle", "waiting", "stopped"):
+            raise ValueError("unsupported collector state")
+        version = str(b.get("version") or "")[:80]
+        result = str(b.get("result") or "")[:24]
+        file_name = str(b.get("file_name") or "")
+        if file_name:
+            if len(file_name) > 160 or file_name in (".", "..") or "/" in file_name or "\\\\" in file_name:
+                raise ValueError("file_name must be a basename")
+            if any(ord(ch) < 32 for ch in file_name):
+                raise ValueError("invalid file_name")
+        sha256 = str(b.get("sha256") or "").lower()
+        size_bytes = b.get("size_bytes")
+        if sha256 and not re.fullmatch(r"[a-f0-9]{64}", sha256):
+            raise ValueError("sha256 must be 64 hex characters")
+        if size_bytes is not None and (type(size_bytes) is not int or size_bytes < 0):
+            raise ValueError("size_bytes must be a non-negative integer")
+        if kind == "file_transfer" and result == "success" and (not sha256 or not size_bytes):
+            raise ValueError("successful file_transfer requires sha256 and positive size_bytes")
+        court_id = str(b.get("court_id") or "")[:80]
+        case_no = str(b.get("case_no") or "")[:90]
+        error_code = str(b.get("error_code") or "")[:80]
+        error_summary = " ".join(str(b.get("error_summary") or "").split())[:240]
+        # Escalation is a queue signal only. Grok polls the existing rung-3 bot API;
+        # normal status, file, recoverable error, and 429 events never call an AI.
+        needs_grok = (kind == "error" and state == "stopped" and b.get("needs_grok") is True)
+        normalized = {"name": name, "event_id": event_id, "kind": kind, "state": state,
+                      "version": version, "result": result, "file_name": file_name,
+                      "sha256": sha256, "size_bytes": size_bytes, "court_id": court_id,
+                      "case_no": case_no, "error_code": error_code,
+                      "error_summary": error_summary, "needs_grok": needs_grok}
+        digest = hashlib.sha256(json.dumps(normalized, ensure_ascii=False, sort_keys=True,
+                                             separators=(",", ":")).encode()).hexdigest()
+        grok_call = None
+        with db() as con:
+            if self._collector_ok(con, name) is None:
+                return self._json(403, {"ok": False, "error": "approved collector token required"})
+            con.execute("BEGIN IMMEDIATE")
+            old = con.execute("SELECT payload_sha256 FROM collector_events WHERE name=? AND event_id=?",
+                              (name, event_id)).fetchone()
+            if old:
+                if not hmac.compare_digest(old["payload_sha256"], digest):
+                    con.rollback()
+                    return self._json(409, {"ok": False, "error": "event_id reused with different content"})
+                con.commit()
+                return self._json(200, {"ok": True, "status": "DUPLICATE_DELIVERY", "event_id": event_id})
+            con.execute("""INSERT INTO collector_events
+                (name,event_id,at,kind,state,version,result,file_name,sha256,size_bytes,court_id,case_no,
+                 error_code,error_summary,payload_sha256,needs_grok)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (name,event_id,now(),kind,state,version,result,file_name,sha256,size_bytes,court_id,
+                 case_no,error_code,error_summary,digest,1 if needs_grok else 0))
+            if needs_grok:
+                grok_call = uuid.uuid4().hex[:16]
+                reason = ("수집기 정지 후 자동 복구 실패: " + (error_code or "UNKNOWN") +
+                          (": " + error_summary if error_summary else ""))[:500]
+                con.execute("""INSERT INTO calls
+                    (id,kind,name,level,created_at,status,reason,goal,previous,input_mode,phone)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (grok_call,"ask",name,3,now(),"pending",reason,
+                     "수집 중단 원인과 안전한 복구 선택지를 검토","자동 복구 실패",
+                     "text",1))
+                audit(con,name,"collector stopped; queued rung-3 Grok review")
+            con.commit()
+        if needs_grok:
+            link = (PUBLIC_URL.rstrip("/") + "/admin#calls") if PUBLIC_URL else ""
+            notify({"type":"collector_stopped","collector":name,"call_id":grok_call,
+                    "error_code":error_code,"reason":error_summary[:200],"link":link})
+        return self._json(200, {"ok": True, "status": "accepted", "event_id": event_id,
+                                "grok_queued": bool(needs_grok)})
 
     def _updates(self, q):
         name = q.get("name", "")
@@ -573,6 +664,9 @@ class Handler(BaseHTTPRequestHandler):
                               con.execute("SELECT * FROM calls ORDER BY created_at DESC LIMIT 40")],
                     "instructions": [dict(r) for r in con.execute("SELECT * FROM instructions ORDER BY created_at DESC LIMIT 30")],
                     "reports": [dict(r) for r in con.execute("SELECT id,name,at,case_no,task_type,success,needs_human FROM reports ORDER BY id DESC LIMIT 30")],
+                    "collector_events": [dict(r) for r in con.execute(
+                        "SELECT name,event_id,at,kind,state,version,result,file_name,sha256,size_bytes,court_id,case_no,error_code,error_summary,needs_grok "
+                        "FROM collector_events ORDER BY at DESC LIMIT 120")],
                     "sites": kv_get(con, "sites"), "routes": kv_get(con, "routes"), "ladder": kv_get(con, "ladder"),
                     "policy": kv_get(con, "policy"),
                     "defaults": COLLECTOR_DEFAULTS,
