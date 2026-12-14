@@ -54,6 +54,9 @@ def init(con):
     CREATE INDEX IF NOT EXISTS auction_receipts_key_idx
       ON auction_document_receipts(auction_key,doc_type,result);
     """)
+    receipt_columns={r["name"] for r in con.execute("PRAGMA table_info(auction_document_receipts)")}
+    if "conflict_with" not in receipt_columns:
+        con.execute("ALTER TABLE auction_document_receipts ADD COLUMN conflict_with TEXT NOT NULL DEFAULT ''")
 
 
 def _text(value, limit=160):
