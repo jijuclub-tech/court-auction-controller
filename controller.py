@@ -432,16 +432,42 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- new: heartbeat / updates ----
     def _heartbeat(self, b):
-        name = str(b.get("name") or "")
+        name = str(b.get("name") or "").strip()
+        if not name or len(name)>60:
+            return self._json(400, {"ok":False,"error":"collector name required"})
+        def clean(value, limit):
+            value=" ".join(str(value or "").split())
+            value=re.sub(r"(?i)(password|passwd|token|authorization|cookie|api[_-]?key)(\\s*[:=]\\s*)[^\\s,;]+",
+                         r"\\1\\2[REDACTED]",value)
+            return value[:limit]
+        state=clean(b.get("state"),32).lower()
+        safe={"state":state,"version":clean(b.get("version"),40),
+              "route":clean(b.get("route"),100),"step":clean(b.get("step"),80),
+              "steps":clean(b.get("steps"),40),"current_case":clean(b.get("current_case") or b.get("case_no"),90),
+              "success_count":b.get("success_count",b.get("successes")),
+              "failure_count":b.get("failure_count",b.get("failures")),
+              "queue_count":b.get("queue_count",b.get("queue_remaining")),
+              "ladder_level":clean(b.get("ladder_level"),20),
+              "controller_rev":clean(b.get("controller_rev"),40),
+              "wait_reason":clean(b.get("wait_reason"),80)}
+        for key in ("success_count","failure_count","queue_count"):
+            value=safe[key]
+            safe[key]=value if type(value) is int and 0<=value<=100000000 else None
+        raw_logs=b.get("recent_logs",b.get("logs",[]))
+        if isinstance(raw_logs,str):
+            raw_logs=raw_logs.splitlines()
+        if not isinstance(raw_logs,list):
+            raw_logs=[]
+        safe["recent_logs"]=[clean(x,200) for x in raw_logs[-5:]]
+        st=json.dumps(safe,ensure_ascii=False,separators=(",",":"))
         with db() as con:
             if self._collector_ok(con, name) is None:
                 return self._json(403, {"ok": False})
-            st = json.dumps(b, ensure_ascii=False)[:4000]
             con.execute("UPDATE collectors SET last_seen=?, last_state=?, version=? WHERE name=?",
-                        (now(), st, str(b.get("version") or "")[:40], name))
-            con.execute("INSERT INTO heartbeats(name,at,state) VALUES(?,?,?)", (name, now(), st))
+                        (now(),st,safe["version"],name))
+            con.execute("INSERT INTO heartbeats(name,at,state) VALUES(?,?,?)",(name,now(),st))
             cap(con)
-        return self._json(200, {"ok": True})
+        return self._json(200, {"ok": True,"accepted_fields":list(safe.keys())})
 
     def _collector_event(self, b):
         """Accept small, idempotent collector telemetry; never persist raw bodies or paths."""
