@@ -9,7 +9,10 @@ import time
 from datetime import datetime, timezone
 
 
-STALE_SECONDS = max(60, min(86400, int(os.environ.get("CONTROLLER_COLLECTOR_STALE_SECONDS", "600"))))
+try:
+    STALE_SECONDS = max(60, min(86400, int(os.environ.get("CONTROLLER_COLLECTOR_STALE_SECONDS", "600"))))
+except ValueError:
+    STALE_SECONDS = 600
 BOT_NAME = "grok-operations"
 
 
