@@ -700,10 +700,11 @@ async function loadDispatchJobs(){
    const wait=n.cooldown_until>now?Math.ceil((n.cooldown_until-now)/60)+'분 대기':'정상';
    return '<tr><td>'+esc(n.name)+'</td><td>'+esc(n.network_group)+'</td><td>'+esc(n.consecutive_429)+'</td><td>'+esc(wait)+'</td><td>'+esc(n.last_429_at?ago(new Date(n.last_429_at*1000).toISOString()):'-')+'</td></tr>';
   }).join(''):'<tr><td colspan="5" class="mut">수집기별 공인 IP 묶음이 아직 등록되지 않았습니다. 지정 전에는 자동 이관이 다른 공인 IP를 보장할 수 없습니다.</td></tr>');
- $('pausedCollectors').innerHTML='<tr><th>수집기</th><th>오류</th><th>원인 기록</th><th>정상 확인</th><th>작업</th></tr>'+
-  ((r.paused_collectors||[]).length?r.paused_collectors.map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+esc(p.error_code)+'</td><td>'+esc(p.detail||'-')+'</td>'+
+ $('pausedCollectors').innerHTML='<tr><th>수집기</th><th>정지 사유</th><th>마지막 접속</th><th>원인 기록</th><th>정상 확인</th><th>작업</th></tr>'+
+  ((r.paused_collectors||[]).length?r.paused_collectors.map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+esc(p.error_code)+'</td>'+
+   '<td>'+esc(p.last_seen?ago(p.last_seen):'미접속')+'</td><td>'+esc(p.detail||'-')+'</td>'+
    '<td>'+esc(p.good_health_count||0)+' / 3</td><td><button data-resume-collector="'+esc(p.name)+'">관리자 재개</button></td></tr>').join(''):
-   '<tr><td colspan="5" class="mut">경매 작업이 정지된 PC가 없습니다.</td></tr>');
+   '<tr><td colspan="6" class="mut">경매 작업이 정지된 PC가 없습니다.</td></tr>');
  document.querySelectorAll('[data-resume-collector]').forEach(b=>b.onclick=()=>resumeCollector(b.getAttribute('data-resume-collector')));
  $('sourceHolds').innerHTML='<tr><th>출처</th><th>차단 사유</th><th>수집기</th><th>상세</th><th></th></tr>'+
   ((r.source_holds||[]).length?r.source_holds.map(h=>'<tr><td>'+esc(h.source_id)+'</td><td>'+esc(h.error_code)+'</td><td>'+esc(h.held_by)+'</td><td>'+esc(h.detail||'-')+'</td>'+
