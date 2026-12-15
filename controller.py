@@ -51,6 +51,7 @@ import collector_control
 import nas_transfer
 import auction_coverage
 import server_sync
+import bot_operations
 import collector_key_wallet_T_v0_2 as device_keys
 
 VERSION = "S-0.1.6-CONTROL+T-v0.6-NAS-TRANSFER-CONTROL"
@@ -144,6 +145,7 @@ def init():
         server_sync.init(con)
         auction_coverage.init(con)
         device_keys.init_schema(con)
+        bot_operations.init(con)
 
 
 def kv_get(con, k, default=None):
@@ -302,6 +304,8 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, method):
         u = urlparse(self.path)
         p, q = u.path.rstrip("/") or "/", {k: v[0] for k, v in parse_qs(u.query).items()}
+        if bot_operations.route(self, method, p, q, db=db, now=now):
+            return
         if site_map_ingest.route(self, method, p, q):
             return
         if server_sync.route(self, method, p, q):
