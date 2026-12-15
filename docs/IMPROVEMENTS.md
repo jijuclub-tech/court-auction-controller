@@ -13,3 +13,5 @@
 | 2026-12-15 | 영동 감정평가서 창에서 `429 Too Many Requests / nginx`가 12/14 11:38부터 계속됨(`VIEWER_429` 28줄), NO_PROGRESS 4회 정지, 정지 화면이 429를 못 보여 줌, 재시작마다 같은 사건부터 열림, STOP 이름을 먼저 바꿔 러너가 재시작됨 | 낙찰가 수집으로 전환(12:45), 업체 보충 지시, 30분 대기·재확인 | [법원 감정평가 수집 판단 기준](COURT_APPRAISAL_DECISION_CRITERIA_KO.md)을 **필수 판단 기준**으로 따르고, 429 판별·IP/서버 판단 절차·큐 뒤로 저장·NO_PROGRESS 제외·STOP/와치독 순서·설치 전 시험·정지 보고(화면 증거)를 수집기가 스스로 한다 | [영동 장애 종합 정리](INCIDENT_YEONGDONG_20261215_KO.md), #72, #76 |
 
 > **필수 판단 기준**: 법원 감정평가 수집의 개발·오류 처리는 [COURT_APPRAISAL_DECISION_CRITERIA_KO.md](COURT_APPRAISAL_DECISION_CRITERIA_KO.md)를 따른다 (한영님 2026-12-15 14:39 KST 지시).
+
+> **개발 방식 제안**: 속도 등 실행 옵션을 명령어로 조절하는 공통 모듈 제안은 [COLLECTOR_RUNTIME_OPTIONS_KO.md](COLLECTOR_RUNTIME_OPTIONS_KO.md)에 있다 (한영님 2026-12-15 17:29 KST 지시).

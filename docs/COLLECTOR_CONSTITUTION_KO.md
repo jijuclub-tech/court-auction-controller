@@ -97,3 +97,7 @@
 
 - 근거: 2026-12-15 14:39 KST 한영님 지시. 영동 장애에서 나온 규칙을 모은 [법원 감정평가 수집 판단 기준](COURT_APPRAISAL_DECISION_CRITERIA_KO.md)은 법원 감정평가서 수집기의 개발과 오류 처리에서 **반드시 따를 필수 판단 기준**이다. 사례 근거는 [영동 장애 종합 정리](INCIDENT_YEONGDONG_20261215_KO.md).
 - 이 기준은 제8조·제9조의 `SecretaryCollector`가 담아야 할 동작에 더해 적용하며, 기존 조항은 바꾸지 않는다.
+
+## 개발 방식 제안 (실행 옵션을 명령어로 조절)
+
+- 근거: 2026-12-15 17:29 KST 한영님 지시. 속도 등 옵션을 명령어만으로 쉽게 조절하는 공통 모듈 개발 방식은 [COLLECTOR_RUNTIME_OPTIONS_KO.md](COLLECTOR_RUNTIME_OPTIONS_KO.md)에 제안으로 올렸다(ChatGPT 구현 대상). 제8조 상속 규정과 제9조 '눈치'에 연결되며, 기존 조항은 바꾸지 않는다.
