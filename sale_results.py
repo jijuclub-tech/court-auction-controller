@@ -10,7 +10,7 @@ import sqlite3
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-CASE = re.compile(r"^\\d{4}타경\\d+$")
+CASE = re.compile(r"^\d{4}타경\d+$")
 MAX_ROWS = 10000
 KST = ZoneInfo("Asia/Seoul")
 TERMINAL = re.compile(r"유찰|변경|연기|취하|취소|정지|최고가매각|낙찰|매각")
@@ -39,13 +39,13 @@ def init(con):
 def _date(value):
     value = str(value or "").strip()
     try:
-        return date.fromisoformat(value).isoformat() if re.fullmatch(r"\\d{4}-\\d{2}-\\d{2}", value) else ""
+        return date.fromisoformat(value).isoformat() if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) else ""
     except ValueError:
         return ""
 
 
 def _short(value, limit):
-    return re.sub(r"[\\x00-\\x1f]+", " ", str(value or "")).strip()[:limit]
+    return re.sub(r"[\x00-\x1f]+", " ", str(value or "")).strip()[:limit]
 
 
 def _integer(value, maximum=10**15):
@@ -69,7 +69,7 @@ def _normalize(raw):
     if not isinstance(raw, dict):
         return None
     court = _short(raw.get("court"), 90)
-    case_no = re.sub(r"\\s+", "", _short(raw.get("case_no") or raw.get("caseNumber"), 40))
+    case_no = re.sub(r"\s+", "", _short(raw.get("case_no") or raw.get("caseNumber"), 40))
     sale_date = _date(raw.get("sale_date") or raw.get("saleDate"))
     item_no = _integer(raw.get("item_no") if raw.get("item_no") is not None else raw.get("itemNumber"), 100000)
     result = _short(raw.get("result"), 60)
