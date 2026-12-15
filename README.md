@@ -75,6 +75,13 @@ wget -qO- https://raw.githubusercontent.com/jijuclub-tech/court-auction-controll
 API 키: 관리인 화면에서 넣거나 `controller.env`에 `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`.
 글록 봇은 `CONTROLLER_BOT_TOKEN`으로 `GET /api/bot/learning`에서 일을 가져갑니다. 자세한 주소 약속: `docs/LEARNING_PROTOCOL.md`.
 
+## 매각결과 수신·공개 피드 (신규)
+
+- 승인된 수집기는 `POST /api/collector/sale-results`로 매각결과 JSON 스냅샷을 올립니다. 관제기가 SQLite에 사건+물건+매각기일 키로 저장하고 중복 전송은 갱신 처리합니다.
+- BIDGUARD는 `GET /api/v1/public/sale-results`에서 관제기 자료를 읽습니다. 관제기 환경변수 `CONTROLLER_SALE_RESULTS_READ_TOKEN`과 서비스 쪽 `BIDGUARD_SALE_RESULTS_FEED_TOKEN`은 같은 긴 난수값이어야 합니다. `BIDGUARD_SALE_RESULTS_FEED_URL`은 이 GET 주소를 가리킵니다.
+- 결과 게시 기준일은 매각기일 다음 날입니다. 관리자 일정 API `GET /api/admin/sale-results`는 오늘 게시 예정과 지연 건, 마지막 수신시각을 보여줍니다. 결과를 아직 받지 못한 사건은 매각으로 표시하지 않습니다.
+- 기본 입력 경로는 HTTPS이며 수집기는 기존 승인 이름과 개별 `X-Collector-Token`을 사용합니다. 서비스 조회에는 별도 읽기 전용 토큰이 필요합니다.
+
 ## S-0.1.0-CONTROL (2026-11-17) — 관제형 수집기와 짝을 이루는 관제기
 
 `controller.py` 하나로 돕니다. 파이썬 3 기본 기능만 쓰므로 따로 설치할 꾸러미가 없습니다.
