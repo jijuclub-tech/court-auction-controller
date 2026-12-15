@@ -146,7 +146,11 @@ def route(handler, method, path, query, *, db, now):
             return handler._json(403, {"ok": False})
         with db() as con:
             r = con.execute("SELECT version,last_seen,state FROM bot_runtime WHERE name=?", (BOT_NAME,)).fetchone()
+            age = _elapsed(r["last_seen"], time.time()) if r else None
             return handler._json(200, {"ok": True, "bot": (dict(r) if r else None),
+                                       "is_online": age is not None and age <= 900,
+                                       "seconds_since_seen": age,
                                        "poll_interval_seconds": 300,
+                                       "bot_stale_after_seconds": 900,
                                        "collector_stale_after_seconds": STALE_SECONDS})
     return False
