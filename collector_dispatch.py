@@ -7,11 +7,13 @@ import re
 import sqlite3
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 KINDS = {'appraisal', 'sale_spec', 'registry', 'case_status', 'other'}
 SHA = re.compile(r'^[a-f0-9]{64}$')
 LEASE_SECONDS = 900
+STALE_HEARTBEAT_SECONDS = 600
 
 def init(con):
     con.executescript("""
@@ -264,6 +266,19 @@ def enqueue(con, b):
         con.rollback()
         raise
 
+def _collector_is_stale(con, name, now):
+    row=con.execute('SELECT status,last_seen FROM collectors WHERE name=?',(name,)).fetchone()
+    if not row or row['status']!='approved' or not row['last_seen']:
+        return True
+    try:
+        seen=datetime.fromisoformat(str(row['last_seen']).replace('Z','+00:00'))
+        if seen.tzinfo is None:
+            seen=seen.replace(tzinfo=timezone.utc)
+        return now-int(seen.timestamp()) >= STALE_HEARTBEAT_SECONDS
+    except (TypeError,ValueError,OverflowError):
+        return True
+
+
 def _network_group(con, name):
     row=con.execute('SELECT network_group FROM collector_networks WHERE name=?',(name,)).fetchone()
     return row['network_group'] if row else 'UNASSIGNED:'+name
@@ -354,9 +369,34 @@ def claim(con, name, work_class='COURT_AUCTION'):
         if work_class=='COURT_AUCTION' and int(limit['cooldown_until'])>now:
             con.commit()
             return None
-        # Expired work requires reconciliation, never blind duplicate allocation.
-        con.execute("UPDATE central_jobs SET status='REVIEW',updated_at=? WHERE status IN ('LEASED','ACKED') AND lease_until<=?",
-                    (now,now))
+        # Keep a live collector's expired lease for review. If its heartbeat is stale,
+        # fence the old lease, return the work to the shared queue, and hold that PC
+        # out of court work until it sends three spaced READY reports.
+        expired=con.execute("SELECT job_id,assignee,lease_epoch,target_name FROM central_jobs "
+                            "WHERE status IN ('LEASED','ACKED') AND lease_until<=?",(now,)).fetchall()
+        for old_job in expired:
+            owner=str(old_job['assignee'] or '')
+            if owner and _collector_is_stale(con,owner,now):
+                con.execute("INSERT INTO collector_pauses(name,paused_at,error_code,detail,good_health_count,last_health_at) "
+                            "VALUES(?,?,?,?,0,0) ON CONFLICT(name) DO UPDATE SET paused_at=excluded.paused_at,"
+                            "error_code=excluded.error_code,detail=excluded.detail,good_health_count=0,last_health_at=0",
+                            (owner,now,'NO_HEARTBEAT','수집기 heartbeat가 10분 이상 끊긴 상태에서 작업 lease가 만료됨'))
+                event_id='lease-requeued-'+str(old_job['job_id'])+'-'+str(old_job['lease_epoch'])
+                payload=json.dumps({'job_id':old_job['job_id'],'previous_owner':owner,
+                                    'lease_epoch':old_job['lease_epoch'],'reason':'STALE_HEARTBEAT'},
+                                   sort_keys=True,separators=(',',':'))
+                digest=hashlib.sha256(payload.encode()).hexdigest()
+                con.execute("INSERT OR IGNORE INTO central_job_events "
+                            "(event_id,job_id,collector,lease_epoch,kind,payload_sha256,created_at) "
+                            "VALUES(?,?,?,?,?,?,?)",
+                            (event_id,old_job['job_id'],owner,old_job['lease_epoch'],
+                             'offline_lease_reassigned',digest,now))
+                con.execute("UPDATE central_jobs SET status='PENDING',assignee=NULL,lease_until=0,"
+                            "lease_epoch=lease_epoch+1,target_name=NULL,updated_at=? WHERE job_id=?",
+                            (now,old_job['job_id']))
+            else:
+                con.execute("UPDATE central_jobs SET status='REVIEW',updated_at=? WHERE job_id=?",
+                            (now,old_job['job_id']))
         own = con.execute("""SELECT * FROM central_jobs WHERE assignee=? AND work_class=?
           AND status IN ('LEASED','ACKED') AND lease_until>? ORDER BY created_at LIMIT 1""",(name,work_class,now)).fetchone()
         if own:
