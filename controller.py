@@ -577,11 +577,11 @@ class Handler(BaseHTTPRequestHandler):
                     lv = out["ladder"].get("levels", {})
                     lv["3"] = [x for x in lv.get("3", []) if x.get("kind") != "controller"]
             out["commands"] = collector_control.pull(con,name)
-        # 승인 프로그램은 설정 rev와 독립적으로 매 요청에 포함한다.
-        # 그래야 수집기가 설정 변경이 없어도 버전 동기화를 확인할 수 있다.
-        pr = con.execute("SELECT * FROM programs WHERE approved=1 ORDER BY created_at DESC, rowid DESC LIMIT 1").fetchone()
-        if pr:
-            out["program"] = {"version": pr["version"], "file": pr["file"], "sha256": pr["sha256"], "approved": True}
+            # 승인 프로그램은 설정 rev와 독립적으로 매 요청에 포함한다.
+            # 그래야 수집기가 설정 변경이 없어도 버전 동기화를 확인할 수 있다.
+            pr = con.execute("SELECT * FROM programs WHERE approved=1 ORDER BY created_at DESC, rowid DESC LIMIT 1").fetchone()
+            if pr:
+                out["program"] = {"version": pr["version"], "file": pr["file"], "sha256": pr["sha256"], "approved": True}
         return self._json(200, out)
 
     def _update_file(self, fname, q):
