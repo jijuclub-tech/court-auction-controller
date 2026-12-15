@@ -365,6 +365,13 @@ def claim(con, name, work_class='COURT_AUCTION'):
     con.execute('BEGIN IMMEDIATE')
     try:
         group=_network_group(con,name)
+        # Mark silent approved PCs unavailable even when they had no active lease.
+        # Their next court assignment waits for three spaced READY health reports.
+        for node in con.execute("SELECT name,last_seen FROM collectors WHERE status='approved' AND last_seen IS NOT NULL").fetchall():
+            if _collector_is_stale(con,node['name'],now):
+                con.execute("INSERT OR IGNORE INTO collector_pauses(name,paused_at,error_code,detail,good_health_count,last_health_at) "
+                            "VALUES(?,?,?,?,0,0)",
+                            (node['name'],now,'NO_HEARTBEAT','수집기 heartbeat가 10분 이상 보고되지 않음'))
         limit=_cooldown(con,group)
         if work_class=='COURT_AUCTION' and int(limit['cooldown_until'])>now:
             con.commit()
