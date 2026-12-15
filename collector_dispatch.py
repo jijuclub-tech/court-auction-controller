@@ -384,9 +384,8 @@ def claim(con, name, work_class='COURT_AUCTION'):
         for old_job in expired:
             owner=str(old_job['assignee'] or '')
             if owner and _collector_is_stale(con,owner,now):
-                con.execute("INSERT INTO collector_pauses(name,paused_at,error_code,detail,good_health_count,last_health_at) "
-                            "VALUES(?,?,?,?,0,0) ON CONFLICT(name) DO UPDATE SET paused_at=excluded.paused_at,"
-                            "error_code=excluded.error_code,detail=excluded.detail,good_health_count=0,last_health_at=0",
+                con.execute("INSERT OR IGNORE INTO collector_pauses(name,paused_at,error_code,detail,good_health_count,last_health_at) "
+                            "VALUES(?,?,?,?,0,0)",
                             (owner,now,'NO_HEARTBEAT','수집기 heartbeat가 10분 이상 끊긴 상태에서 작업 lease가 만료됨'))
                 event_id='lease-requeued-'+str(old_job['job_id'])+'-'+str(old_job['lease_epoch'])
                 payload=json.dumps({'job_id':old_job['job_id'],'previous_owner':owner,
