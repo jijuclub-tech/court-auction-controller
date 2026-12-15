@@ -260,10 +260,11 @@ td,th{padding:10px 8px}
 
 <section id="t_updates">
  <div class="card"><h2>프로그램 갱신</h2>
- <p class="mut">새 수집기 묶음(zip)을 올리고 '승인'하면, 수집기가 다음 점검 때 받아 SHA-256을 확인하고 받아 두기만 합니다. 설치는 그 PC에서 관리인이 직접 합니다.</p>
+ <p class="mut">관리자가 승인한 패키지의 버전·SHA-256과 수집기별 설치 버전·다운로드 검증 상태를 확인합니다. 검증된 다운로드는 캐시에 보관됩니다. 설치기 자동 적용·재시작·자가점검은 별도 연결이 필요합니다.</p>
  <div class="row"><input id="pfile" type="file" class="grow"><input id="pver" placeholder="판 (예: S-0.3.31-CONTROL)">
  <label><input id="pappr" type="checkbox"> 바로 승인</label><button class="go" onclick="uploadProgram()">올리기</button></div>
- <table id="programs"></table></div>
+ <h3>수집기별 버전 동기화</h3><table id="collectorVersions"></table>
+ <h3>승인 프로그램</h3><table id="programs"></table></div>
 </section>
 
 <section id="t_logs">
@@ -795,8 +796,25 @@ function drawOrders(){ $('orders').innerHTML = '<tr><th>때</th><th>수집기</t
 async function sendOrder(){ const cases=$('ocases').value.split(/[\n,]/).map(s=>s.trim()).filter(Boolean); if(!$('oname').value||!cases.length) return toast('수집기와 사건번호를 넣으십시오.');
   const b={name:$('oname').value, task_type:$('otype').value, cases, must_wait_seconds:+$('owait').value||5}; if($('osave').value.trim()) b.save_path=$('osave').value.trim();
   await api('/api/admin/instruction', b); $('ocases').value=''; toast('지시서를 보냈습니다.'); load(); }
-function drawPrograms(){ $('programs').innerHTML = '<tr><th>판</th><th>파일</th><th>SHA-256</th><th>승인</th><th></th></tr>' + S.programs.map(p=>`<tr><td>${esc(p.version)}</td><td>${esc(p.file)}</td><td class="mut">${esc(p.sha256.slice(0,16))}…</td>
-  <td>${p.approved?'<span class="pill ok">승인</span>':'<span class="pill">대기</span>'}</td><td><button class="sm" data-v="${esc(p.version)}" data-f="${esc(p.file)}" onclick="approveProg(this.dataset.v,this.dataset.f,${p.approved?0:1})">${p.approved?'승인 취소':'승인'}</button></td></tr>`).join(''); }
+function drawPrograms(){
+ const approved=(S.programs||[]).filter(p=>p.approved).sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at)));
+ const latest=approved[0]||null;
+ const cols=(S.collectors||[]).filter(c=>c.status==='approved');
+ $('collectorVersions').innerHTML='<tr><th>수집기</th><th>현재 보고 판</th><th>승인 최신 판</th><th>동기화 상태</th><th>마지막 확인</th></tr>'+
+  (cols.length?cols.map(c=>{
+   const event=(S.collector_events||[]).find(e=>e.name===c.name&&(e.kind==='version'||e.kind==='error'));
+   const staged=event&&event.kind==='version'&&event.result==='UPDATE_STAGED';
+   const failed=event&&event.kind==='error'&&String(event.error_code||'').startsWith('APPROVED_UPDATE_');
+   const same=latest&&String(c.version||'')===String(latest.version);
+   const status=same?'<span class="pill ok">최신 설치판 보고</span>':
+    staged?'<span class="pill wait">다운로드·해시 확인 완료 · 설치 대기</span>':
+    failed?'<span class="pill bad">업데이트 수신 오류</span>':
+    latest?'<span class="pill wait">동기화 확인 대기</span>':'<span class="pill">승인판 없음</span>';
+   return '<tr><td>'+esc(c.name)+'</td><td>'+esc(c.version||'미보고')+'</td><td>'+esc(latest?latest.version:'-')+'</td><td>'+status+'</td><td>'+esc(ago(event?event.at:c.last_seen))+'</td></tr>';
+  }).join(''):'<tr><td colspan="5" class="mut">승인된 수집기가 없습니다.</td></tr>');
+ $('programs').innerHTML = '<tr><th>판</th><th>파일</th><th>SHA-256</th><th>승인</th><th></th></tr>' + (S.programs||[]).map(p=>`<tr><td>${esc(p.version)}</td><td>${esc(p.file)}</td><td class="mut">${esc((p.sha256||'').slice(0,16))}…</td>
+  <td>${p.approved?'<span class="pill ok">승인</span>':'<span class="pill">대기</span>'}</td><td><button class="sm" data-v="${esc(p.version)}" data-f="${esc(p.file)}" onclick="approveProg(this.dataset.v,this.dataset.f,${p.approved?0:1})">${p.approved?'승인 취소':'승인'}</button></td></tr>`).join('');
+}
 async function approveProg(version,file,approved){ await api('/api/admin/program',{version,file,approved:!!approved}); load(); }
 async function uploadProgram(){ const f=$('pfile').files[0], v=$('pver').value.trim(); if(!f||!v) return toast('파일과 판을 넣으십시오.');
   if(!/^[A-Za-z0-9._-]{1,120}$/.test(f.name)) return toast('파일 이름은 영문·숫자·._- 만 됩니다.');
