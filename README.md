@@ -132,6 +132,13 @@ GitHub Actions는 쓰지 않습니다.
 자세한 설치·테스트 및 인쇄/복구 안내: [docs/KEY_WALLET_BETA.md](docs/KEY_WALLET_BETA.md). 테스트: `python3 -m unittest -v test_key_wallet`. 이 기능은 키·실데이터 없이 GitHub에 게시되며 실제 발급/백업/복원은 설치 기기에서 검증해야 합니다.
 
 
+## 글록 봇 정기 점검
+
+- 봇은 5분 주기로 관제기 `/api/bot/operations`를 폴링해 미확인 오류·장시간 미접속 수집기·승인 프로그램 버전을 확인합니다.
+- 봇 heartbeat와 점검 결과를 기록하며, 관리자용 `/api/admin/bot_status`에서 마지막 접속을 확인할 수 있습니다.
+- 실제 봇 프로세스의 상시 실행·재시작은 봇 PC의 서비스 설정이 필요합니다. 승인된 패키지 다운로드가 곧 수집기 설치 완료를 뜻하지는 않습니다.
+- 상세 API 및 운영 조건: [docs/BOT_OPERATIONS.md](docs/BOT_OPERATIONS.md).
+
 ## 수집기 모니터링·제어
 
 관리자 화면에는 최근 heartbeat의 상태와 명령 확인 내역을 표시합니다. 기존 수집기 업데이트 API로 사건 경계 멈춤·재개·사건 경계 종료·즉시 보고 명령을 전달합니다. 현재 사건, 단계, 성공·실패, 큐 수, 최근 로그가 heartbeat에 실려야 표시됩니다. 명령을 실행하고 ACK하는 수집기 측 연결 전에는 관리 화면의 버튼이 명령을 대기열에만 넣습니다.
