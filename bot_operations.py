@@ -1,6 +1,7 @@
 """Scheduled Grok bot operations polling and collector incident review."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -57,7 +58,7 @@ def _operations(con, now_fn):
             continue
         age = _elapsed(r["last_seen"], now_epoch)
         if age is not None and age >= STALE_SECONDS:
-            op_id = "stale:" + r["name"] + ":" + (r["last_seen"] or "never")
+            op_id = "stale:" + hashlib.sha256((r["name"] + "|" + (r["last_seen"] or "never")).encode()).hexdigest()
             if op_id not in seen:
                 out.append({"operation_id": op_id, "type": "collector_stale",
                             "collector": r["name"], "last_seen": r["last_seen"],
@@ -68,7 +69,7 @@ def _operations(con, now_fn):
         "WHERE kind='error' AND at >= datetime('now','-30 days') ORDER BY at DESC LIMIT 500"
     ).fetchall()
     for r in errs:
-        op_id = "error:" + r["name"] + ":" + r["event_id"]
+        op_id = "error:" + hashlib.sha256((r["name"] + "|" + r["event_id"]).encode()).hexdigest()
         if op_id not in seen:
             out.append({"operation_id": op_id, "type": "collector_error",
                         "collector": r["name"], "reported_at": r["at"],
