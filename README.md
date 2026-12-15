@@ -140,6 +140,8 @@ GitHub Actions는 쓰지 않습니다.
 - 상세 API 및 운영 조건: [docs/BOT_OPERATIONS.md](docs/BOT_OPERATIONS.md).
 
 ## 수집기 모니터링·제어
+자세한 장비 무응답 감지·lease 재분배·3회 복귀 점검 규칙: [docs/COLLECTOR_FAILOVER.md](docs/COLLECTOR_FAILOVER.md).
+
 
 관리자 화면에는 최근 heartbeat의 상태와 명령 확인 내역을 표시합니다. 기존 수집기 업데이트 API로 사건 경계 멈춤·재개·사건 경계 종료·즉시 보고 명령을 전달합니다. 현재 사건, 단계, 성공·실패, 큐 수, 최근 로그가 heartbeat에 실려야 표시됩니다. 명령을 실행하고 ACK하는 수집기 측 연결 전에는 관리 화면의 버튼이 명령을 대기열에만 넣습니다.
 
