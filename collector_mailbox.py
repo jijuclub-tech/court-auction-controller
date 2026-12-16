@@ -1,0 +1,139 @@
+"""Durable 60-second collector mailbox. Separate from legacy instruction queues."""
+import json
+import re
+import time
+import uuid
+
+ACTIONS = {"NOTICE", "ERROR_GUIDANCE", "REPORT_NOW", "NAS_RESCAN",
+           "PAUSE_AT_CASE_BOUNDARY", "RESUME"}
+TERMINAL = {"DONE", "FAILED", "REJECTED", "UNCERTAIN"}
+PHASES = {"RECEIVED", "RUNNING"} | TERMINAL
+MAX_PENDING = 200
+
+def init(con):
+    con.executescript("""
+    CREATE TABLE IF NOT EXISTS mailbox_messages (
+      id TEXT PRIMARY KEY, request_id TEXT UNIQUE NOT NULL,
+      target TEXT NOT NULL, action TEXT NOT NULL, payload TEXT NOT NULL,
+      created_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS mailbox_deliveries (
+      id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING',
+      at INTEGER NOT NULL, result TEXT NOT NULL DEFAULT '{}',
+      PRIMARY KEY(id,name), FOREIGN KEY(id) REFERENCES mailbox_messages(id));
+    CREATE INDEX IF NOT EXISTS mailbox_name_status ON mailbox_deliveries(name,status,at);
+    CREATE TABLE IF NOT EXISTS mailbox_presence (
+      name TEXT PRIMARY KEY, at INTEGER NOT NULL, state TEXT NOT NULL);
+    """)
+
+def compact(obj):
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",",":"))
+
+def string(v, limit):
+    if not isinstance(v,str) or not v.strip() or len(v)>limit or any(ord(c)<32 and c not in "\n\t" for c in v):
+        raise ValueError("invalid text")
+    return v
+
+def payload_for(action, p):
+    if not isinstance(p,dict):
+        raise ValueError("payload must be object")
+    if action == "NOTICE":
+        if set(p)!={"message"}: raise ValueError("notice fields")
+        return {"message":string(p["message"],2000)}
+    if action == "ERROR_GUIDANCE":
+        if set(p)!={"error_code","message"}: raise ValueError("guidance fields")
+        code=string(p["error_code"],80)
+        if not re.fullmatch(r"[A-Z0-9_.-]+",code): raise ValueError("invalid error code")
+        return {"error_code":code,"message":string(p["message"],2000)}
+    if action not in ACTIONS or p: raise ValueError("unsupported action or fields")
+    return {}
+
+def publish(con,b,now=None):
+    stamp=int(time.time()) if now is None else now
+    target=string(b.get("target"),60)
+    action=string(b.get("action"),40)
+    request_id=string(b.get("request_id"),100)
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,100}",request_id): raise ValueError("bad request_id")
+    payload=compact(payload_for(action,b.get("payload",{})))
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        old=con.execute("SELECT * FROM mailbox_messages WHERE request_id=?",(request_id,)).fetchone()
+        if old:
+            if (target,action,payload)!=(old["target"],old["action"],old["payload"]):
+                raise ValueError("request_id conflict")
+            mid=old["id"]
+        else:
+            names=[r[0] for r in con.execute("SELECT name FROM collectors WHERE status='approved' AND token_hash<>'' AND type='control' AND (?='ALL' OR name=?) ORDER BY name",(target,target))]
+            if not names: raise ValueError("no approved control recipients")
+            for name in names:
+                count=con.execute("SELECT COUNT(*) FROM mailbox_deliveries WHERE name=? AND status IN ('PENDING','RECEIVED','RUNNING')",(name,)).fetchone()[0]
+                if count>=MAX_PENDING: raise ValueError("recipient queue full")
+            mid=uuid.uuid4().hex
+            con.execute("INSERT INTO mailbox_messages VALUES(?,?,?,?,?,?)",(mid,request_id,target,action,payload,stamp))
+            con.executemany("INSERT INTO mailbox_deliveries(id,name,at) VALUES(?,?,?)",[(mid,n,stamp) for n in names])
+        recipients=[dict(r) for r in con.execute("SELECT name,status,at FROM mailbox_deliveries WHERE id=? ORDER BY name",(mid,))]
+        con.commit()
+        return {"id":mid,"recipients":recipients}
+    except Exception:
+        con.rollback(); raise
+
+def poll(con,name,state,now=None):
+    stamp=int(time.time()) if now is None else now
+    # Poll never consumes a message. RUNNING is retained for visibility; client reconciles on restart.
+    if not isinstance(state,dict) or len(compact(state))>2000: raise ValueError("bad state")
+    with con:
+        con.execute("INSERT INTO mailbox_presence VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET at=excluded.at,state=excluded.state",(name,stamp,compact(state)))
+        rows=con.execute("""SELECT m.id,m.action,m.payload,d.status,m.created_at
+          FROM mailbox_messages m JOIN mailbox_deliveries d ON m.id=d.id
+          WHERE d.name=? AND d.status IN ('PENDING','RECEIVED','RUNNING')
+          ORDER BY m.created_at,m.rowid LIMIT 200""",(name,)).fetchall()
+    return [{"id":r["id"],"action":r["action"],"payload":json.loads(r["payload"]),"status":r["status"]} for r in rows]
+
+def ack(con,name,b,now=None):
+    stamp=int(time.time()) if now is None else now
+    mid=string(b.get("id"),64)
+    phase=string(b.get("status"),20)
+    result=b.get("result",{})
+    if phase not in PHASES or not isinstance(result,dict) or len(compact(result))>2000: raise ValueError("bad acknowledgment")
+    result=compact(result)
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        row=con.execute("SELECT status,result FROM mailbox_deliveries WHERE id=? AND name=?",(mid,name)).fetchone()
+        if not row: raise PermissionError("not a recipient")
+        old=row["status"]
+        if old==phase:
+            if result!=row["result"]: raise ValueError("ack result conflict")
+        elif old in TERMINAL:
+            raise ValueError("terminal state")
+        elif phase not in {"PENDING":{"RECEIVED"}, "RECEIVED":{"RUNNING","REJECTED","UNCERTAIN"}, "RUNNING":TERMINAL}[old]:
+            raise ValueError("invalid transition")
+        else:
+            con.execute("UPDATE mailbox_deliveries SET status=?,at=?,result=? WHERE id=? AND name=?",(phase,stamp,result,mid,name))
+        con.commit()
+        return {"id":mid,"status":phase}
+    except Exception:
+        con.rollback(); raise
+
+def route(handler,method,path,q):
+    if path not in ("/api/admin/mailbox","/api/collector/mailbox/poll","/api/collector/mailbox/ack"): return False
+    try:
+        with handler.db_module() as con:
+            if path=="/api/admin/mailbox":
+                if not handler._admin(): handler._json(403,{"ok":False}); return True
+                if method=="POST":
+                    out=publish(con,handler._body())
+                elif method=="GET":
+                    out={"deliveries":[dict(r) for r in con.execute("""SELECT m.id,m.action,m.target,d.name,d.status,d.at,d.result
+                    FROM mailbox_messages m JOIN mailbox_deliveries d ON m.id=d.id ORDER BY m.created_at DESC LIMIT 500""")],
+                         "presence":[dict(r) for r in con.execute("SELECT * FROM mailbox_presence ORDER BY name")]}
+                else: raise ValueError("method")
+            else:
+                if method!="POST": raise ValueError("method")
+                b=handler._body()
+                name=b.get("name")
+                row=handler._collector_ok(con,name) if isinstance(name,str) else None
+                if not row or row["type"]!="control": handler._json(403,{"ok":False}); return True
+                out={"messages":poll(con,name,b.get("state",{}))} if path.endswith("/poll") else ack(con,name,b)
+        handler._json(200,{"ok":True,**out})
+    except PermissionError: handler._json(403,{"ok":False,"error":"recipient authorization"})
+    except ValueError: handler._json(400,{"ok":False,"error":"invalid mailbox operation"})
+    return True

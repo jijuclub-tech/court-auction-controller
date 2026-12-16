@@ -190,6 +190,14 @@ td,th{padding:10px 8px}
 </section>
 
 <section id="t_orders">
+ <div class="card"><h2>1분 지시함</h2>
+ <div class="row"><select id="mbtarget"><option value="ALL">전체 승인 관제형</option></select>
+ <select id="mbaction"><option value="REPORT_NOW">지금 상태 보고</option><option value="NOTICE">공지 저장</option><option value="ERROR_GUIDANCE">오류 대응 참고 지침 저장</option><option value="NAS_RESCAN">NAS 재점검</option><option value="PAUSE_AT_CASE_BOUNDARY">현재 작업 후 일시정지</option><option value="RESUME">지시함 정지 해제</option></select></div>
+ <input id="mberror" placeholder="오류 코드 (오류 지침일 때)">
+ <textarea id="mbmessage" rows="3" maxlength="2000" placeholder="공지 또는 오류 대응 참고 내용"></textarea>
+ <div class="row"><button id="mbsend" class="go" onclick="sendMailbox()">지시 보내기</button><button onclick="loadMailbox()">새로고침</button></div>
+ <h3>수집기 최근 확인</h3><table id="mbpresence"></table>
+ <h3>수신 및 처리 상태</h3><table id="mbresults"></table></div>
  <div class="card"><h2>지시서 (기존 관제형 지시)</h2>
  <p class="mut">수집기의 Collect 탭(관제형)이 받아서 사건번호별로 수행하고 결과를 보고합니다.</p>
  <div class="row"><select id="oname"></select>
@@ -280,7 +288,7 @@ function beep(){if(!sound||!audioCtx)return;const o=audioCtx.createOscillator(),
   g.gain.setValueAtTime(.2,audioCtx.currentTime);o.start();o.stop(audioCtx.currentTime+.35);}
 
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>tab(b.dataset.t));
-function tab(t){if(t==='performance' && T){if(!$('perfDate').value)$('perfDate').value=perfKstDay();loadAppraisalCounts();loadPerformance().catch(()=>{});loadPerformanceIncidents().catch(()=>{});}
+function tab(t){if(t==='orders' && T && S) loadMailbox().catch(()=>{});if(t==='performance' && T){if(!$('perfDate').value)$('perfDate').value=perfKstDay();loadAppraisalCounts();loadPerformance().catch(()=>{});loadPerformanceIncidents().catch(()=>{});}
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
   document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id==='t_'+t));location.hash=t;}
 tab((location.hash||'#calls').slice(1).split('#')[0]||'calls');
@@ -296,7 +304,7 @@ async function load(first){
     W = {sites: clone(S.sites || d.sites || []), routes: clone(S.routes || d.routes || []), ladder: clone(S.ladder || d.ladder || {levels:{}})};
     drawSites(); drawRouteSites(); drawRoutes(); drawLadder();
   }
-  drawCalls(); drawCollectors(); drawOrders(); drawPrograms(); drawLogs(); drawLearning(); drawAssistants();
+  drawCalls(); drawCollectors(); drawOrders(); if(location.hash==='#orders') loadMailbox().catch(()=>{}); drawPrograms(); drawLogs(); drawLearning(); drawAssistants();
 }
 
 /* ---------- calls ---------- */
@@ -526,6 +534,36 @@ async function bookAct(site_id, version, action){
   await api('/api/admin/learning/book', b); toast('처리했습니다.'); load(); }
 
 /* ---------- orders / updates / logs ---------- */
+
+let mbPending=null, mbLoading=false;
+async function loadMailbox(){
+  if(mbLoading)return;mbLoading=true;
+  try{
+    const target=$('mbtarget'), selected=target.value;
+    const opts=['<option value="ALL">전체 승인 관제형</option>'].concat((S?.collectors||[]).filter(x=>x.status==='approved'&&x.has_access_key&&x.type==='control').map(x=>'<option value="'+esc(x.name)+'">'+esc(x.name)+'</option>'));
+    target.innerHTML=opts.join('');if([...target.options].some(x=>x.value===selected))target.value=selected;
+    const r=await api('/api/admin/mailbox');
+    $('mbpresence').innerHTML='<tr><th>수집기</th><th>마지막 확인</th><th>상태</th></tr>'+r.presence.map(x=>{
+      const seconds=Math.floor(Date.now()/1000-x.at);return '<tr><td>'+esc(x.name)+'</td><td>'+esc(seconds)+'초 전</td><td>'+esc(seconds>90?'연결 확인 필요':'확인됨')+'</td></tr>';
+    }).join('');
+    $('mbresults').innerHTML='<tr><th>수집기</th><th>명령</th><th>상태</th><th>결과</th></tr>'+r.deliveries.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(x.action)+'</td><td>'+esc(x.status)+'</td><td>'+esc(x.result)+'</td></tr>').join('');
+  } finally{mbLoading=false;}
+}
+async function sendMailbox(){
+  const btn=$('mbsend');if(btn.disabled)return;
+  const action=$('mbaction').value,target=$('mbtarget').value,message=$('mbmessage').value.trim();
+  const payload=action==='NOTICE'?{message}:action==='ERROR_GUIDANCE'?{error_code:$('mberror').value.trim(),message}:{};
+  const content=JSON.stringify({target,action,payload});
+  if(!mbPending||mbPending.content!==content){
+    if(!confirm(target+' 대상 '+action+' 지시를 발행합니까?'))return;
+    mbPending={content,request_id:crypto.randomUUID()};
+  }
+  btn.disabled=true;
+  try{const r=await api('/api/admin/mailbox',{target,action,payload,request_id:mbPending.request_id});
+    mbPending=null;toast('지시 등록: '+r.recipients.length+'대 (수신 대기)');await loadMailbox();
+  } finally{btn.disabled=false;}
+}
+
 function drawOrders(){ $('orders').innerHTML = '<tr><th>때</th><th>수집기</th><th>상태</th><th>내용</th></tr>' + S.instructions.map(o=>{let b={};try{b=JSON.parse(o.body)}catch(e){}
   return `<tr><td>${esc(ago(o.created_at))}</td><td>${esc(o.name)}</td><td>${o.status==='pending'?'대기':'보냄'}</td><td>${esc(b.task_type||'')} ${esc((b.cases||[]).length)}건</td></tr>`}).join(''); }
 async function sendOrder(){ const cases=$('ocases').value.split(/[\n,]/).map(s=>s.trim()).filter(Boolean); if(!$('oname').value||!cases.length) return toast('수집기와 사건번호를 넣으십시오.');
