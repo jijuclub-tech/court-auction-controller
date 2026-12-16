@@ -47,6 +47,7 @@ import learning
 import performance
 import site_map_ingest
 import collector_dispatch
+import collector_mailbox
 import collector_key_wallet_T_v0_2 as device_keys
 
 VERSION = "S-0.1.2-CONTROL+T-v0.2-KEYS"
@@ -126,6 +127,7 @@ def init():
         performance.init(con)
         site_map_ingest.init(con, DATA)
         collector_dispatch.init(con)
+        collector_mailbox.init(con)
         device_keys.init_schema(con)
 
 
@@ -294,6 +296,8 @@ class Handler(BaseHTTPRequestHandler):
         if performance.route(self, method, p, q):    # 성과 통계 / 사건 이력 (admin 공통라우트 이전)
             return
         if collector_dispatch.route(self, method, p, q):  # 2대 수집기 중앙 업무/ACK/중복방지
+            return
+        if collector_mailbox.route(self, method, p, q):
             return
         if p.startswith("/api/admin/"):
             if not self._admin():
