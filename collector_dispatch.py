@@ -358,7 +358,7 @@ def rate_limit_429(con, name, b):
         con.rollback()
         raise
 
-def claim(con, name, work_class='COURT_AUCTION'):
+def claim(con, name, work_class='COURT_AUCTION', case_only=False):
     if work_class not in ('COURT_AUCTION','OTHER_INFO'):
         raise ValueError('unknown work_class')
     now = _clock()
@@ -417,11 +417,16 @@ def claim(con, name, work_class='COURT_AUCTION'):
                 con.commit()
                 return None
             job = con.execute("""SELECT * FROM central_jobs WHERE status='PENDING'
+                AND (?=0 OR (doc_type='case_status' AND doc_version='v1'
+                     AND lower(source_id) IN ('court','courtauction','courtauction.go.kr','www.courtauction.go.kr','court_auction')
+                     AND case_no NOT GLOB '*[^0-9]*' AND length(case_no) BETWEEN 10 AND 18
+                     AND item_no NOT GLOB '*[^0-9]*' AND item_no GLOB '[1-9]*' AND length(item_no)<=6
+                     AND court_id NOT GLOB '*[^A-Za-z0-9]*' AND length(court_id) BETWEEN 3 AND 15))
                 AND work_class=? AND NOT EXISTS (SELECT 1 FROM source_holds sh WHERE sh.source_id=central_jobs.source_id)
                 AND (target_name IS NULL OR target_name=?)
                 AND (route_network_group IS NULL OR route_network_group=?)
                 ORDER BY CASE WHEN target_name=? THEN 0 ELSE 1 END,
-                priority DESC,created_at ASC,job_id ASC LIMIT 1""",(work_class,name,group,name)).fetchone()
+                priority DESC,created_at ASC,job_id ASC LIMIT 1""",(int(case_only),work_class,name,group,name)).fetchone()
             if job:
                 con.execute("UPDATE central_jobs SET status='LEASED',assignee=?,lease_epoch=lease_epoch+1,lease_until=?,updated_at=? WHERE job_id=? AND status='PENDING'",
                             (name,now+LEASE_SECONDS,now,job['job_id']))
@@ -542,7 +547,7 @@ def verify(con,b):
 def route(handler, method, path, query):
     if path not in ('/api/admin/jobs','/api/admin/jobs/reconcile','/api/admin/jobs/verify','/api/admin/source-holds/release',
                     '/api/admin/collectors/network','/api/admin/collectors/resume',
-                    '/api/collector/jobs/claim','/api/collector/jobs/ack',
+                    '/api/collector/jobs/claim','/api/collector/jobs/ack','/api/collector/jobs/court-failure',
                     '/api/collector/jobs/report','/api/collector/jobs/rate-limit',
                     '/api/collector/jobs/worker-error','/api/collector/jobs/health','/api/collector/jobs/source-block'):
         return False
@@ -594,8 +599,20 @@ def route(handler, method, path, query):
         elif path == '/api/admin/source-holds/release' and method == 'POST':
             with handler.db_module() as con:
                 out = {'ok':True,**release_source(con,str(handler._body().get('source_id') or '').strip())}
+        elif path == '/api/collector/jobs/court-failure' and method=='POST':
+            import dispatch_policy as policy
+            with handler.db_module() as con:
+                if row['type']!='control' or not re.fullmatch(r'[a-zA-Z0-9._:-]{8,120}',str(body.get('event_id') or '')):raise ValueError('event')
+                policy.failure(con,name,body)
+                out={'ok':True}
         elif path == '/api/collector/jobs/claim' and method == 'POST':
             with handler.db_module() as con:
+                import dispatch_policy as policy
+                permit=policy.policy(con,name)
+                con.commit()
+                if row['type']!='control' or not permit['enabled'] or name==policy.LG:
+                    handler._json(200,{'ok':True,'job':None,'reason':'NO_COURT_PERMIT'})
+                    return True
                 paused=con.execute('SELECT error_code,paused_at FROM collector_pauses WHERE name=?',(name,)).fetchone()
                 work_class=str(body.get('work_class') or 'COURT_AUCTION').upper()
                 job=None
@@ -604,7 +621,10 @@ def route(handler, method, path, query):
                          'preferred_work_class':'OTHER_INFO','error_code':paused['error_code'],
                          'paused_at':paused['paused_at']}
                 else:
-                    job=claim(con,name,work_class)
+                    case_only=body.get('case_status_v1_only') is True
+                    if case_only and row['type'] != 'control':
+                        raise PermissionError('control only')
+                    job=claim(con,name,work_class,case_only)
                     out={'ok':True,'job':job,'work_class':work_class}
                 if job is None and not (paused and work_class=='COURT_AUCTION'):
                     group=_network_group(con,name)
@@ -648,3 +668,4 @@ def route(handler, method, path, query):
     except (ValueError,KeyError,TypeError,OSError,sqlite3.IntegrityError) as exc:
         handler._json(400,{'ok':False,'error':str(exc)[:160]})
     return True
+
