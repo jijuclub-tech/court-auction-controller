@@ -123,6 +123,17 @@ td,th{padding:10px 8px}
  <div id="assistQuickCards" class="assistGrid"></div>
 </div>
 <section id="t_assistants">
+ <div class="card"><h2>글록봇 직접 지시</h2>
+ <p id="grokSeen">연결 확인 중</p>
+ <select id="grokTarget" aria-label="점검 대상"></select>
+ <select id="grokAction" aria-label="지시 종류">
+ <option value="CHECK_UPGRADE">설치판과 가동판 비교</option>
+ <option value="CHECK_STALL">수집 정체 원인 확인</option>
+ <option value="CHECK_CONNECTION">관제기 교신 확인</option></select>
+ <button onclick="sendGrok(this)">점검 지시</button>
+ <button onclick="refreshGrok()">결과 확인</button>
+ <p class="mut">동일한 미완료 지시는 한 건으로 합칩니다. 완료 여부는 글록봇 회신 기준입니다.</p>
+ <div id="grokJobs"></div></div>
  <div class="card"><h2>AI 비서단 · COMMAND CREW</h2>
  <p class="mut">역할별 비서가 각각 기존 기능 화면으로 연결됩니다. 상태 표시는 서버가 제공하는 설정값만 사용하며, 실제 API 호출·수집 성공을 의미하지 않습니다.</p>
  <div id="assistFullCards" class="assistGrid"></div>
@@ -365,8 +376,32 @@ tab((location.hash||'#calls').slice(1).split('#')[0]||'calls');
 function clone(x){return JSON.parse(JSON.stringify(x));}
 function markDirty(){dirty=true;['dirty1','dirty2','dirty3'].forEach(i=>$(i).textContent='· 저장 안 한 변경 있음');}
 
+async function sendGrok(button){
+  button.disabled=true;
+  try{await refreshGrok({target:$('grokTarget').value,action:$('grokAction').value});}
+  finally{button.disabled=false;}
+}
+async function refreshGrok(body){
+  try{
+    const d=await api('/api/admin/grok',body);
+    if(!d.ok || !Array.isArray(d.jobs))throw Error('invalid');
+    $('grokSeen').textContent=(d.online?'수신기 연결됨':'수신기 미연결')+' · 마지막 조회 '+(d.last_seen?new Date(d.last_seen*1000).toLocaleString():'없음');
+    const label={PENDING:'수신 대기',ACK:'접수',DONE:'완료 보고',BLOCKED:'조치 필요',FAILED:'실패',EXPIRED:'기한 만료'};
+    const actions=Object.fromEntries(Array.from($('grokAction').options,o=>[o.value,o.text]));
+    $('grokJobs').replaceChildren(...d.jobs.map(j=>{
+      const p=document.createElement('p');
+      p.textContent=[new Date(j.created*1000).toLocaleString(),j.target,actions[j.action],label[j.status],j.result].filter(Boolean).join(' · ');
+      return p;
+    }));
+  }catch(e){$('grokSeen').textContent='통신 실패 · 최신 접수 여부 미확인';$('grokJobs').replaceChildren();}
+}
 async function load(first){
   S = await api('/api/admin/state');
+  const target=$('grokTarget'), oldTarget=target.value;
+  target.replaceChildren(new Option('관제기','controller'),new Option('전체 수집기','fleet'),
+    ...S.collectors.filter(c=>c.status==='approved').map(c=>new Option(c.name,c.name)));
+  if(oldTarget)target.value=oldTarget;
+  if(first || $('t_assistants').classList.contains('on'))refreshGrok();
   $('hdr').textContent = S.version + ' · 판 ' + S.rev;
   if (!dirty || first) {
     const d = S.defaults || {};
@@ -983,3 +1018,4 @@ function drawAssistants(){
 </script>
 </body>
 </html>
+
