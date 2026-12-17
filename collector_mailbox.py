@@ -4,7 +4,22 @@ import re
 import time
 import uuid
 
-ACTIONS = {"NOTICE", "ERROR_GUIDANCE", "REPORT_NOW", "NAS_RESCAN",
+from pathlib import Path
+SUPERVISOR = {"SUPERVISOR_INSTALL","SUPERVISOR_UPGRADE","SUPERVISOR_RESTART","SUPERVISOR_ROLLBACK"}
+RELEASES = Path(__file__).with_name("supervisor_releases")
+
+def release(version):
+    if not isinstance(version,str) or not re.fullmatch(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}",version):
+        raise ValueError("bad version")
+    path=RELEASES/(version+".json")
+    if not path.is_file() or path.stat().st_size>160000:
+        raise ValueError("not in catalog")
+    bundle=json.loads(path.read_text(encoding="utf8"))
+    if bundle.get("version")!=version or set(bundle)!={"version","data","signature"}:
+        raise ValueError("bad release")
+    return bundle
+
+ACTIONS = SUPERVISOR | {"NOTICE", "ERROR_GUIDANCE", "REPORT_NOW", "NAS_RESCAN",
            "PAUSE_AT_CASE_BOUNDARY", "RESUME"}
 TERMINAL = {"DONE", "FAILED", "REJECTED", "UNCERTAIN"}
 PHASES = {"RECEIVED", "RUNNING"} | TERMINAL
@@ -12,6 +27,8 @@ MAX_PENDING = 200
 
 def init(con):
     con.executescript("""
+    CREATE TABLE IF NOT EXISTS supervisor_receipts(
+      name TEXT, event TEXT, at INTEGER, PRIMARY KEY(name,event));
     CREATE TABLE IF NOT EXISTS mailbox_messages (
       id TEXT PRIMARY KEY, request_id TEXT UNIQUE NOT NULL,
       target TEXT NOT NULL, action TEXT NOT NULL, payload TEXT NOT NULL,
@@ -27,6 +44,12 @@ def init(con):
       name TEXT PRIMARY KEY, at INTEGER NOT NULL, state TEXT NOT NULL);
     """)
 
+def first_report(con,name,event):
+    if not isinstance(event,str) or not re.fullmatch("[0-9a-f]{64}",event):
+        raise ValueError("supervisor event id")
+    return con.execute("INSERT OR IGNORE INTO supervisor_receipts VALUES(?,?,?)",
+                       (name,event,int(time.time()))).rowcount==1
+
 def compact(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",",":"))
 
@@ -38,6 +61,10 @@ def string(v, limit):
 def payload_for(action, p):
     if not isinstance(p,dict):
         raise ValueError("payload must be object")
+    if action in ("SUPERVISOR_INSTALL","SUPERVISOR_UPGRADE"):
+        if set(p)!={"version"}: raise ValueError("version only")
+        release(p["version"])
+        return p
     if action == "NOTICE":
         if set(p)!={"message"}: raise ValueError("notice fields")
         return {"message":string(p["message"],2000)}
@@ -56,6 +83,8 @@ def publish(con,b,now=None,actor="admin"):
     stamp=int(time.time()) if now is None else now
     target=string(b.get("target"),60)
     action=string(b.get("action"),40)
+    if action in SUPERVISOR and target!="collector-03":
+        raise ValueError("3ho pilot only")
     request_id=string(b.get("request_id"),100)
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,100}",request_id): raise ValueError("bad request_id")
     payload=compact(payload_for(action,b.get("payload",{})))
@@ -67,6 +96,11 @@ def publish(con,b,now=None,actor="admin"):
                 raise ValueError("request_id conflict")
             mid=old["id"]
         else:
+            if action in SUPERVISOR and con.execute("""SELECT 1 FROM mailbox_deliveries d
+                JOIN mailbox_messages m ON m.id=d.id JOIN mailbox_meta x ON x.id=d.id
+                WHERE d.name=? AND m.action GLOB 'SUPERVISOR_*'
+                AND (d.status='RUNNING' OR (d.status IN ('PENDING','RECEIVED') AND x.expires>?))""",(target,stamp)).fetchone():
+                raise ValueError("previous supervisor operation pending")
             names=[r[0] for r in con.execute("SELECT name FROM collectors WHERE status='approved' AND token_hash<>'' AND type='control' AND (?='ALL' OR name=? OR (?='EXTERNAL' AND name GLOB 'collector-0[3-7]')) ORDER BY name",(target,target,target))]
             if not names: raise ValueError("no approved control recipients")
             for name in names:
@@ -125,7 +159,7 @@ def ack(con,name,b,now=None):
         con.rollback(); raise
 
 def route(handler,method,path,q):
-    if path not in ("/api/admin/mailbox","/api/collector/mailbox/poll","/api/collector/mailbox/ack"): return False
+    if path not in ("/api/collector/mailbox/release","/api/admin/mailbox","/api/collector/mailbox/poll","/api/collector/mailbox/ack"): return False
     try:
         with handler.db_module() as con:
             if path=="/api/admin/mailbox":
@@ -143,7 +177,15 @@ def route(handler,method,path,q):
                 name=b.get("name")
                 row=handler._collector_ok(con,name) if isinstance(name,str) else None
                 if not row or row["type"]!="control": handler._json(403,{"ok":False}); return True
-                out={"messages":poll(con,name,b.get("state",{}))} if path.endswith("/poll") else ack(con,name,b)
+                if path.endswith("/release"):
+                    message=con.execute("""SELECT m.payload FROM mailbox_messages m
+                     JOIN mailbox_deliveries d ON m.id=d.id JOIN mailbox_meta x ON x.id=d.id
+                     WHERE m.id=? AND d.name=? AND m.target=d.name AND d.status='RUNNING'
+                     AND m.action IN ('SUPERVISOR_INSTALL','SUPERVISOR_UPGRADE') AND x.expires>?""",
+                     (string(b.get("id"),32),name,int(time.time()))).fetchone()
+                    if name!="collector-03" or not message: raise PermissionError()
+                    out={"bundle":release(json.loads(message[0])["version"])}
+                else: out={"messages":poll(con,name,b.get("state",{}))} if path.endswith("/poll") else ack(con,name,b)
         handler._json(200,{"ok":True,**out})
     except PermissionError: handler._json(403,{"ok":False,"error":"recipient authorization"})
     except ValueError: handler._json(400,{"ok":False,"error":"invalid mailbox operation"})
