@@ -433,6 +433,8 @@ class Handler(BaseHTTPRequestHandler):
         with db() as con:
             if self._collector_ok(con, name) is None:
                 return self._json(403, {"ok": False})
+            if b.get("task_type")=="supervisor" and not collector_mailbox.first_report(con,name,b.get("event_id")):
+                return self._json(200, {"ok":True,"duplicate":True})
             con.execute("INSERT INTO reports(name,at,instruction_id,case_no,task_type,success,needs_human,body) "
                         "VALUES(?,?,?,?,?,?,?,?)", (name, now(), str(b.get("instruction_id") or ""), str(b["case_no"])[:90],
                                                     str(b.get("task_type") or "")[:40], 1 if b.get("success") else 0,

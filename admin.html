@@ -250,7 +250,13 @@ td,th{padding:10px 8px}
 <section id="t_orders">
  <div class="card"><h2>1분 지시함</h2>
  <div class="row"><select id="mbtarget"><option value="ALL">전체 승인 관제형</option></select>
- <select id="mbaction"><option value="REPORT_NOW">지금 상태 보고</option><option value="NOTICE">공지 저장</option><option value="ERROR_GUIDANCE">오류 대응 참고 지침 저장</option><option value="NAS_RESCAN">NAS 재점검</option><option value="PAUSE_AT_CASE_BOUNDARY">현재 작업 후 일시정지</option><option value="RESUME">지시함 정지 해제</option></select></div>
+ <select id="mbaction"><option value="REPORT_NOW">지금 상태 보고</option><option value="NOTICE">공지 저장</option><option value="ERROR_GUIDANCE">오류 대응 참고 지침 저장</option><option value="NAS_RESCAN">NAS 재점검</option><option value="PAUSE_AT_CASE_BOUNDARY">현재 작업 후 일시정지</option><option value="RESUME">지시함 정지 해제</option>
+ <option value="SUPERVISOR_INSTALL">3호 감독기 설치</option>
+ <option value="SUPERVISOR_UPGRADE">3호 감독기 업그레이드</option>
+ <option value="SUPERVISOR_RESTART">3호 감독기 재시작</option>
+ <option value="SUPERVISOR_ROLLBACK">3호 감독기 이전판 복원</option></select></div>
+ <label>3호 감독기 설치·업그레이드 버전 <input id="watchVersion" value="0.1.1" maxlength="14"></label>
+ <p>collector-03 전용 · 작업 중이면 전환을 기다립니다. 수신 결과와 현재 실행 상태를 각각 확인하세요.</p>
  <input id="mberror" placeholder="오류 코드 (오류 지침일 때)">
  <textarea id="mbmessage" rows="3" maxlength="2000" placeholder="공지 또는 오류 대응 참고 내용"></textarea>
  <div class="row"><button id="mbsend" class="go" onclick="sendMailbox()">지시 보내기</button><button onclick="loadMailbox()">새로고침</button></div>
@@ -809,7 +815,7 @@ async function loadMailbox(){
     target.innerHTML=opts.join('');if([...target.options].some(x=>x.value===selected))target.value=selected;
     const r=await api('/api/admin/mailbox');
     $('mbpresence').innerHTML='<tr><th>수집기</th><th>마지막 확인</th><th>상태</th></tr>'+r.presence.map(x=>{
-      const seconds=Math.floor(Date.now()/1000-x.at);return '<tr><td>'+esc(x.name)+'</td><td>'+esc(seconds)+'초 전</td><td>'+esc(seconds>90?'오프라인 · 통제 불가':'확인됨')+'</td></tr>';
+      const seconds=Math.floor(Date.now()/1000-x.at);return '<tr><td>'+esc(x.name)+'</td><td>'+esc(seconds)+'초 전</td><td>'+esc(seconds>90?'오프라인 · 통제 불가':'확인됨')+' '+esc(JSON.stringify(JSON.parse(x.state||'{}').supervisor||{}))+'</td></tr>';
     }).join('');
     $('mbresults').innerHTML='<tr><th>수집기</th><th>명령</th><th>상태</th><th>결과</th></tr>'+r.deliveries.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(x.action)+'</td><td>'+esc(x.status)+'</td><td>'+esc(x.result)+'</td></tr>').join('');
   } finally{mbLoading=false;}
@@ -817,7 +823,8 @@ async function loadMailbox(){
 async function sendMailbox(){
   const btn=$('mbsend');if(btn.disabled)return;
   const action=$('mbaction').value,target=$('mbtarget').value,message=$('mbmessage').value.trim();
-  const payload=action==='NOTICE'?{message}:action==='ERROR_GUIDANCE'?{error_code:$('mberror').value.trim(),message}:{};
+  if(action.startsWith('SUPERVISOR_')&&target!=='collector-03'){toast('collector-03을 선택하세요');return;}
+  const payload=['SUPERVISOR_INSTALL','SUPERVISOR_UPGRADE'].includes(action)?{version:$('watchVersion').value.trim()}:action==='NOTICE'?{message}:action==='ERROR_GUIDANCE'?{error_code:$('mberror').value.trim(),message}:{};
   const content=JSON.stringify({target,action,payload});
   if(!mbPending||mbPending.content!==content){
     if(!confirm(target+' 대상 '+action+' 지시를 발행합니까?'))return;
