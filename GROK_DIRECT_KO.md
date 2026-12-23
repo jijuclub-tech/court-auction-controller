@@ -22,3 +22,8 @@ first=true 수신 후 한 번만 점검합니다. 응답 손실 또는 중단으
 python3 -m unittest -v test_grok_direct
 
 별도 임시 SQLite와 루프백 HTTP에서 검사합니다. 운영 인증, Cloudflare 경유 및 실제 봇 실행은 현장 검증 대상입니다.
+
+## grokq1 보강 (2026-12-23)
+- 미접수(PENDING)를 접수(ACK)보다 먼저 반환하여 100건 조회 제한으로 신규 작업이 묻히는 문제를 수정했습니다.
+- 관리자 화면은 전체 미접수, 접수, 15분 이상 미완료 ACK 수를 구분합니다. 15분은 알림/진단 기준일 뿐, 기존 ACK의 자동 취소·재실행 조건이 아닙니다. 기존 작업 결과를 늦게 회신할 수 있으며 중복 실행 금지 원칙을 유지합니다.
+- `python3 -m unittest -v test_grok_direct test_grok_queue_priority` (기존 5 + 신규 4) 확인. 운영 DB 및 실제 봇 연결은 별도 실기 시험 필요.
