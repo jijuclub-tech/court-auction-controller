@@ -8,6 +8,7 @@ from contextlib import closing
 ADMIN = '/api/admin/grok'
 BOT = '/api/bot/direct/'
 ACTIONS = ('CHECK_UPGRADE', 'CHECK_STALL', 'CHECK_CONNECTION')
+ACK_OVERDUE_SECONDS = 900  # diagnosis only; never retry uncertain accepted jobs
 
 
 def init(con):
@@ -48,14 +49,23 @@ def process(con, path, data, stamp):
             con.execute("INSERT OR IGNORE INTO grok_jobs(id,target,action,status,created) VALUES(?,?,?,'PENDING',?)",
                         (uuid.uuid4().hex,target,action,stamp))
         seen = con.execute('SELECT seen FROM grok_seen WHERE id=1').fetchone()
-        jobs = con.execute("""SELECT * FROM grok_jobs ORDER BY status IN ('ACK','PENDING') DESC,
-                              created DESC,rowid DESC LIMIT 100""")
+        counts = con.execute("""SELECT
+          count(CASE WHEN status='PENDING' THEN 1 END),
+          count(CASE WHEN status='ACK' THEN 1 END),
+          count(CASE WHEN status='ACK' AND ack<=? THEN 1 END)
+          FROM grok_jobs""", (stamp-ACK_OVERDUE_SECONDS,)).fetchone()
+        jobs = con.execute("""SELECT *, CASE WHEN status='ACK' AND ack<=?
+                            THEN 1 ELSE 0 END AS ack_overdue FROM grok_jobs
+                            ORDER BY status='PENDING' DESC, status='ACK' DESC,
+                            created DESC,rowid DESC LIMIT 100""",
+                           (stamp-ACK_OVERDUE_SECONDS,))
         return dict(online=bool(seen and stamp-150 <= seen[0] <= stamp),
-                    last_seen=seen[0] if seen else None, jobs=[dict(j) for j in jobs])
+                    last_seen=seen[0] if seen else None, jobs=[dict(j) for j in jobs],
+                    pending_count=counts[0], ack_count=counts[1], overdue_ack_count=counts[2])
     if path == BOT+'poll':
         con.execute('INSERT OR REPLACE INTO grok_seen VALUES(1,?)',(stamp,))
         jobs = con.execute("""SELECT id,target,action,status,created,ack FROM grok_jobs
-                            WHERE status IN ('PENDING','ACK') ORDER BY created,rowid LIMIT 100""")
+                            WHERE status IN ('PENDING','ACK') ORDER BY status='PENDING' DESC, created,rowid LIMIT 100""")
         return dict(jobs=[dict(j) for j in jobs], next_poll_seconds=60)
     job_id = data.get('id')
     if not isinstance(job_id,str):
