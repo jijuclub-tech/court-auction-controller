@@ -57,7 +57,7 @@ import bot_operations
 import grok_direct
 import collector_key_wallet_T_v0_2 as device_keys
 
-VERSION = "CONTROL-0.7.3-rc.2"
+VERSION = "CONTROL-0.7.3-rc.2-grokq1"
 DATA = Path(os.environ.get("CONTROLLER_DATA", "controller_data"))
 DB_PATH = DATA / "controller.db"
 SHOTS = DATA / "shots"
