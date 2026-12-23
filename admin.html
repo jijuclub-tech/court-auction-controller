@@ -385,7 +385,7 @@ async function refreshGrok(body){
   try{
     const d=await api('/api/admin/grok',body);
     if(!d.ok || !Array.isArray(d.jobs))throw Error('invalid');
-    $('grokSeen').textContent=(d.online?'수신기 연결됨':'수신기 미연결')+' · 마지막 조회 '+(d.last_seen?new Date(d.last_seen*1000).toLocaleString():'없음');
+    $('grokSeen').textContent=(d.online?'수신기 연결됨':'수신기 미연결')+' · 마지막 조회 '+(d.last_seen?new Date(d.last_seen*1000).toLocaleString():'없음')+' · 미접수 '+(d.pending_count??0)+' · 접수 '+(d.ack_count??0)+' · 15분 이상 미완료 '+(d.overdue_ack_count??0);
     const label={PENDING:'수신 대기',ACK:'접수',DONE:'완료 보고',BLOCKED:'조치 필요',FAILED:'실패',EXPIRED:'기한 만료'};
     const actions=Object.fromEntries(Array.from($('grokAction').options,o=>[o.value,o.text]));
     $('grokJobs').replaceChildren(...d.jobs.map(j=>{
