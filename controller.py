@@ -56,7 +56,7 @@ import server_sync
 import bot_operations
 import collector_key_wallet_T_v0_2 as device_keys
 
-VERSION = "CONTROL-0.7.3-rc.2"
+VERSION = "CONTROL-0.7.3-rc.2-fd1"
 DATA = Path(os.environ.get("CONTROLLER_DATA", "controller_data"))
 DB_PATH = DATA / "controller.db"
 SHOTS = DATA / "shots"
@@ -120,8 +120,17 @@ CREATE INDEX IF NOT EXISTS collector_events_at_idx ON collector_events(at DESC);
 DEFAULT_POLICY = {"goal": "법원경매 자료를 천천히·꾸준히 수집", "collector_nodes": []}
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """`with db() as con` commits/rolls back as before, then releases its file handle."""
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+
 def db():
-    con = sqlite3.connect(DB_PATH, timeout=10)
+    con = sqlite3.connect(DB_PATH, timeout=10, factory=_ClosingConnection)
     con.row_factory = sqlite3.Row
     return con
 
@@ -241,6 +250,10 @@ def controller_ai(call_body):
 
 # ---------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
+    # Drop a peer that stays silent this long. Without it every dead connection keeps a file
+    # handle forever; when they run out the server spins at 100% CPU and accepts nobody.
+    timeout = 60
+
     def _site_map_db(self):
         return db()
 
