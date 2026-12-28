@@ -47,6 +47,7 @@ import learning
 import performance
 import site_map_ingest
 import collector_dispatch
+import pico_registry
 import collector_mailbox
 import dispatch_policy
 import collector_control
@@ -56,7 +57,7 @@ import server_sync
 import bot_operations
 import collector_key_wallet_T_v0_2 as device_keys
 
-VERSION = "CONTROL-0.7.3-rc.2"
+VERSION = "CONTROL-0.7.3-rc.2+PICO2.1"
 DATA = Path(os.environ.get("CONTROLLER_DATA", "controller_data"))
 DB_PATH = DATA / "controller.db"
 SHOTS = DATA / "shots"
@@ -149,6 +150,7 @@ def init():
         server_sync.init(con)
         auction_coverage.init(con)
         device_keys.init_schema(con)
+        pico_registry.init(con)
         bot_operations.init(con)
 
 
@@ -345,6 +347,18 @@ class Handler(BaseHTTPRequestHandler):
             if not self._bot():
                 return self._json(403, {"ok": False})
             return self._answer(p.rsplit("/", 1)[1], self._body(), who="grok_bot", only_kind="ask")
+        if method == "POST" and p in ("/api/collector/pico/slots", "/api/collector/pico/bind"):
+            if not self._pairing_transport():
+                return self._json(403, {"ok": False, "error": "HTTPS required for Pico registration"})
+            body = self._body()
+            with db() as con:
+                if p.endswith("/slots"):
+                    uid = pico_registry.serial(body.get("uid"))
+                    con.execute("BEGIN")
+                    code, reply = 200, pico_registry.slots(con, uid)
+                else:
+                    code, reply = pico_registry.bind(con, body, self._collector_ok, audit)
+            return self._json(code, reply)
         if p == "/api/collector/key/claim" and method == "POST":
             return self._claim_collector_key(self._body())
         if p == "/api/collector/connect" and method == "POST":
@@ -376,7 +390,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"ok": False, "error": "not found"})
 
     # ---- existing collector API ----
-    def _claim_collector_key(self, b):
+    def _pairing_transport(self):
         # Remote pairing must cross HTTPS; local loopback is allowed for tests.
         try:
             loopback = __import__("ipaddress").ip_address(self.client_address[0]).is_loopback
@@ -386,9 +400,27 @@ class Handler(BaseHTTPRequestHandler):
                          and loopback and self.headers.get("X-Forwarded-Proto", "").lower() == "https")
         direct_local = (loopback and not self.headers.get("X-Forwarded-For")
                         and not self.headers.get("Forwarded"))
-        if not (isinstance(self.connection, ssl.SSLSocket) or trusted_proxy or direct_local):
+        return isinstance(self.connection, ssl.SSLSocket) or trusted_proxy or direct_local
+
+    def _pairing_name(self, b):
+        alias = str(b.get("name") or "").strip()
+        label = pico_registry.LABEL.fullmatch(alias)
+        if not label and ("number" not in b or alias):
+            return alias
+        if not self._pairing_transport():
+            return ""
+        n = int(label[1]) if label else pico_registry.number(b["number"])
+        if "number" in b and pico_registry.number(b["number"]) != n:
+            return ""
+        with db() as con:
+            return pico_registry.resolve(con, n) or ""
+
+    def _claim_collector_key(self, b):
+        if not self._pairing_transport():
             return self._json(403, {"ok": False, "error": "HTTPS required for device pairing"})
-        name = b.get("name", "")
+        if not isinstance(b.get("name", ""), str):
+            return self._json(403, {"ok": False, "error": "device pairing rejected"})
+        name = self._pairing_name(b)
         with db() as con:
             token, result = device_keys.redeem(con, name, b.get("claim_code", ""))
             if not token:
@@ -396,10 +428,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"ok": False, "error": "device pairing rejected"})
             audit(con, name, "device pairing completed")
         # Returned once only over HTTPS / local-only test channel; never logged.
-        return self._json(200, {"ok": True, "name": name, "collector_token": token})
+        return self._json(200, {"ok": True, "name": b.get("name") or name, "collector_token": token})
 
     def _connect(self, b):
-        name = str(b.get("name") or "").strip()
+        name = self._pairing_name(b)
         if not device_keys.NAME.fullmatch(name):
             return self._json(403, {"ok": False, "error": "registered collector name required"})
         with db() as con:
@@ -715,6 +747,7 @@ class Handler(BaseHTTPRequestHandler):
             with db() as con:
                 return self._json(200, {
                     "ok": True, "version": VERSION, "rev": kv_get(con, "rev", "0"),
+                    "pico_slots": pico_registry.slots(con, admin=True)["slots"],
                     "collectors": [dict(r) for r in con.execute("SELECT name,type,status,first_seen,last_seen,version,last_state,"
                                      "CASE WHEN token_hash<>'' THEN 1 ELSE 0 END has_access_key FROM collectors ORDER BY name")],
                     "calls": [self._call_row(r, with_shot=r["status"] == "pending") for r in
@@ -738,6 +771,18 @@ class Handler(BaseHTTPRequestHandler):
         b = self._body()
         if learning.admin_route(self, method, p, q, b):
             return
+        if p == "/api/admin/pico/reserve":
+            n = pico_registry.number(b.get("number"))
+            name = "collector-%02d" % n
+            with db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                if n in pico_registry.accounts(con) or con.execute(
+                        "SELECT 1 FROM pico_links WHERE number=?", (n,)).fetchone():
+                    return self._json(409, {"ok": False, "error": "number already reserved"})
+                con.execute("INSERT INTO collectors(name,type,status,first_seen) VALUES(?,?,?,?)",
+                            (name, "control", "pending", now()))
+                audit(con, "manager", "Pico 2 number reserved #%d" % n)
+            return self._json(200, {"ok": True, "name": name})
         if p == "/api/admin/collector":
             if "token" in b:
                 raise ValueError("issue collector keys with the encrypted local wallet CLI")

@@ -13,6 +13,7 @@ import unittest
 from datetime import timedelta
 from http.server import ThreadingHTTPServer
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
@@ -116,7 +117,7 @@ class PerformanceAPITests(unittest.TestCase):
         self.assertEqual([q["totals"][k] for k in ("successes", "failures", "duplicates")], [1, 1, 1])
         self.assertEqual(q["by_court"][0]["label"], "서울중앙")
         status, q = self.call("/api/admin/performance?period=week&date="+day+
-                              "&document_type=현황조사서", admin=True)
+                              "&"+urlencode({"document_type":"현황조사서"}), admin=True)
         self.assertEqual(q["status"], "no_reports")
         self.assertEqual(q["totals"]["successes"], 0)
 
@@ -170,6 +171,19 @@ class PerformanceAPITests(unittest.TestCase):
         legacy = self.call("/api/collector/report",
                            {"name": "auto-collector", "case_no": "2025타경1", "success": True}, "t7")
         self.assertEqual(legacy[0], 200)
+
+
+    def test_08_appraisal_counts_and_admin_guard(self):
+        path = "/api/admin/performance/appraisal-downloads"
+        self.assertEqual(self.call(path)[0], 403)
+        self.register("appraisal-counter", "t8")
+        before = self.call(path, admin=True)[1]["periods"]
+        body = self.sample(name="appraisal-counter", event_id="countA", document_type="감정평가서")
+        self.assertEqual(self.call("/api/collector/performance", body, "t8")[0], 200)
+        self.assertTrue(self.call("/api/collector/performance", body, "t8")[1]["duplicate_delivery"])
+        after = self.call(path, admin=True)[1]["periods"]
+        for period in ("day","week","month","total"):
+            self.assertEqual(after[period]["count"], (before[period]["count"] or 0)+1)
 
 
 if __name__ == "__main__":
