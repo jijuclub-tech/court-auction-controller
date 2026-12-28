@@ -217,7 +217,7 @@ def summary(con, q):
 
 def close_day(con, b):
     day = _date(b.get("work_date"))
-    if day >= _today():
+    if date.fromisoformat(day) >= _today():
         raise ValueError("close only completed KST days")
     old = con.execute("SELECT * FROM performance_closures WHERE work_date=?", (day,)).fetchone()
     if old:

@@ -13,7 +13,14 @@ class DualCollectorTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = str(Path(self.tmp.name) / 'jobs.sqlite')
         c = self.con()
-        try: d.init(c)
+        try:
+            from controller import SCHEMA, now
+            c.executescript(SCHEMA)
+            d.init(c)
+            nodes = ['seoul-1', 'jeju-2'] + ['C'+str(i) for i in range(20)]
+            c.executemany("INSERT INTO collectors(name,status,last_seen) VALUES(?,'approved',?)",
+                          [(name, now()) for name in nodes])
+            c.commit()
         finally: c.close()
 
     def tearDown(self):

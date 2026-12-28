@@ -47,9 +47,17 @@ import learning
 import performance
 import site_map_ingest
 import collector_dispatch
+import pico_registry
+import collector_mailbox
+import dispatch_policy
+import collector_control
+import nas_transfer
+import auction_coverage
+import server_sync
+import bot_operations
 import collector_key_wallet_T_v0_2 as device_keys
 
-VERSION = "S-0.1.2-CONTROL+T-v0.2-KEYS"
+VERSION = "CONTROL-0.7.3-rc.2+PICO2.1"
 DATA = Path(os.environ.get("CONTROLLER_DATA", "controller_data"))
 DB_PATH = DATA / "controller.db"
 SHOTS = DATA / "shots"
@@ -99,6 +107,15 @@ CREATE TABLE IF NOT EXISTS programs (
   created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, who TEXT NOT NULL, what TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS collector_events (
+  name TEXT NOT NULL, event_id TEXT NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
+  file_name TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL DEFAULT '', size_bytes INTEGER,
+  court_id TEXT NOT NULL DEFAULT '', case_no TEXT NOT NULL DEFAULT '',
+  error_code TEXT NOT NULL DEFAULT '', error_summary TEXT NOT NULL DEFAULT '',
+  payload_sha256 TEXT NOT NULL, needs_grok INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(name,event_id));
+CREATE INDEX IF NOT EXISTS collector_events_at_idx ON collector_events(at DESC);
 """
 
 DEFAULT_POLICY = {"goal": "법원경매 자료를 천천히·꾸준히 수집", "collector_nodes": []}
@@ -126,7 +143,15 @@ def init():
         performance.init(con)
         site_map_ingest.init(con, DATA)
         collector_dispatch.init(con)
+        collector_mailbox.init(con)
+        dispatch_policy.init(con)
+        collector_control.init(con)
+        nas_transfer.init(con)
+        server_sync.init(con)
+        auction_coverage.init(con)
         device_keys.init_schema(con)
+        pico_registry.init(con)
+        bot_operations.init(con)
 
 
 def kv_get(con, k, default=None):
@@ -285,7 +310,13 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, method):
         u = urlparse(self.path)
         p, q = u.path.rstrip("/") or "/", {k: v[0] for k, v in parse_qs(u.query).items()}
+        if bot_operations.route(self, method, p, q, db=db, now=now):
+            return
         if site_map_ingest.route(self, method, p, q):
+            return
+        if server_sync.route(self, method, p, q):
+            return
+        if auction_coverage.route(self, method, p, q):
             return
         if method == "GET" and p == "/api/health":
             return self._json(200, {"ok": True, "version": VERSION, "time": now()})
@@ -293,7 +324,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._page()
         if performance.route(self, method, p, q):    # 성과 통계 / 사건 이력 (admin 공통라우트 이전)
             return
-        if collector_dispatch.route(self, method, p, q):  # 2대 수집기 중앙 업무/ACK/중복방지
+        if collector_mailbox.route(self,method,p,q):
+            return
+        if collector_control.route(self, method, p):
+            return
+        if nas_transfer.route(self, method, p, q):
+            return
+        if collector_dispatch.route(self, method, p, q):  # 중앙 업무·ACK·분배/중복방지
             return
         if p.startswith("/api/admin/"):
             if not self._admin():
@@ -310,6 +347,18 @@ class Handler(BaseHTTPRequestHandler):
             if not self._bot():
                 return self._json(403, {"ok": False})
             return self._answer(p.rsplit("/", 1)[1], self._body(), who="grok_bot", only_kind="ask")
+        if method == "POST" and p in ("/api/collector/pico/slots", "/api/collector/pico/bind"):
+            if not self._pairing_transport():
+                return self._json(403, {"ok": False, "error": "HTTPS required for Pico registration"})
+            body = self._body()
+            with db() as con:
+                if p.endswith("/slots"):
+                    uid = pico_registry.serial(body.get("uid"))
+                    con.execute("BEGIN")
+                    code, reply = 200, pico_registry.slots(con, uid)
+                else:
+                    code, reply = pico_registry.bind(con, body, self._collector_ok, audit)
+            return self._json(code, reply)
         if p == "/api/collector/key/claim" and method == "POST":
             return self._claim_collector_key(self._body())
         if p == "/api/collector/connect" and method == "POST":
@@ -325,6 +374,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._report(self._body())
         if p == "/api/collector/heartbeat" and method == "POST":
             return self._heartbeat(self._body())
+        if p == "/api/collector/event" and method == "POST":
+            return self._collector_event(self._body())
         if p == "/api/collector/updates" and method == "GET":
             return self._updates(q)
         if p.startswith("/api/collector/update_file/") and method == "GET":
@@ -339,7 +390,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"ok": False, "error": "not found"})
 
     # ---- existing collector API ----
-    def _claim_collector_key(self, b):
+    def _pairing_transport(self):
         # Remote pairing must cross HTTPS; local loopback is allowed for tests.
         try:
             loopback = __import__("ipaddress").ip_address(self.client_address[0]).is_loopback
@@ -349,9 +400,27 @@ class Handler(BaseHTTPRequestHandler):
                          and loopback and self.headers.get("X-Forwarded-Proto", "").lower() == "https")
         direct_local = (loopback and not self.headers.get("X-Forwarded-For")
                         and not self.headers.get("Forwarded"))
-        if not (isinstance(self.connection, ssl.SSLSocket) or trusted_proxy or direct_local):
+        return isinstance(self.connection, ssl.SSLSocket) or trusted_proxy or direct_local
+
+    def _pairing_name(self, b):
+        alias = str(b.get("name") or "").strip()
+        label = pico_registry.LABEL.fullmatch(alias)
+        if not label and ("number" not in b or alias):
+            return alias
+        if not self._pairing_transport():
+            return ""
+        n = int(label[1]) if label else pico_registry.number(b["number"])
+        if "number" in b and pico_registry.number(b["number"]) != n:
+            return ""
+        with db() as con:
+            return pico_registry.resolve(con, n) or ""
+
+    def _claim_collector_key(self, b):
+        if not self._pairing_transport():
             return self._json(403, {"ok": False, "error": "HTTPS required for device pairing"})
-        name = b.get("name", "")
+        if not isinstance(b.get("name", ""), str):
+            return self._json(403, {"ok": False, "error": "device pairing rejected"})
+        name = self._pairing_name(b)
         with db() as con:
             token, result = device_keys.redeem(con, name, b.get("claim_code", ""))
             if not token:
@@ -359,10 +428,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"ok": False, "error": "device pairing rejected"})
             audit(con, name, "device pairing completed")
         # Returned once only over HTTPS / local-only test channel; never logged.
-        return self._json(200, {"ok": True, "name": name, "collector_token": token})
+        return self._json(200, {"ok": True, "name": b.get("name") or name, "collector_token": token})
 
     def _connect(self, b):
-        name = str(b.get("name") or "").strip()
+        name = self._pairing_name(b)
         if not device_keys.NAME.fullmatch(name):
             return self._json(403, {"ok": False, "error": "registered collector name required"})
         with db() as con:
@@ -409,16 +478,122 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- new: heartbeat / updates ----
     def _heartbeat(self, b):
-        name = str(b.get("name") or "")
+        name = str(b.get("name") or "").strip()
+        if not name or len(name)>60:
+            return self._json(400, {"ok":False,"error":"collector name required"})
+        def clean(value, limit):
+            value=" ".join(str(value or "").split())
+            value=re.sub(r"(?i)(password|passwd|token|authorization|cookie|api[_-]?key)(\s*[:=]\s*)[^\s,;]+",
+                         r"\1\2[REDACTED]",value)
+            return value[:limit]
+        state=clean(b.get("state"),32).lower()
+        safe={"state":state,"version":clean(b.get("version"),40),
+              "route":clean(b.get("route"),100),"step":clean(b.get("step"),80),
+              "steps":clean(b.get("steps"),40),"current_case":clean(b.get("current_case") or b.get("case_no"),90),
+              "success_count":b.get("success_count",b.get("successes")),
+              "failure_count":b.get("failure_count",b.get("failures")),
+              "queue_count":b.get("queue_count",b.get("queue_remaining")),
+              "ladder_level":clean(b.get("ladder_level"),20),
+              "controller_rev":clean(b.get("controller_rev"),40),
+              "wait_reason":clean(b.get("wait_reason"),80)}
+        for key in ("success_count","failure_count","queue_count"):
+            value=safe[key]
+            safe[key]=value if type(value) is int and 0<=value<=100000000 else None
+        raw_logs=b.get("recent_logs",b.get("logs",[]))
+        if isinstance(raw_logs,str):
+            raw_logs=raw_logs.splitlines()
+        if not isinstance(raw_logs,list):
+            raw_logs=[]
+        safe["recent_logs"]=[clean(x,200) for x in raw_logs[-5:]]
+        st=json.dumps(safe,ensure_ascii=False,separators=(",",":"))
         with db() as con:
             if self._collector_ok(con, name) is None:
                 return self._json(403, {"ok": False})
-            st = json.dumps(b, ensure_ascii=False)[:4000]
             con.execute("UPDATE collectors SET last_seen=?, last_state=?, version=? WHERE name=?",
-                        (now(), st, str(b.get("version") or "")[:40], name))
-            con.execute("INSERT INTO heartbeats(name,at,state) VALUES(?,?,?)", (name, now(), st))
+                        (now(),st,safe["version"],name))
+            con.execute("INSERT INTO heartbeats(name,at,state) VALUES(?,?,?)",(name,now(),st))
             cap(con)
-        return self._json(200, {"ok": True})
+        return self._json(200, {"ok": True,"accepted_fields":list(safe.keys())})
+
+    def _collector_event(self, b):
+        """Accept small, idempotent collector telemetry; never persist raw bodies or paths."""
+        name = str(b.get("name") or "").strip()
+        event_id = str(b.get("event_id") or "").strip()
+        kind = str(b.get("kind") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,120}", event_id):
+            raise ValueError("event_id required (8..120 safe characters)")
+        if kind not in ("status", "file_transfer", "error", "version"):
+            raise ValueError("unsupported event kind")
+        state = str(b.get("state") or "").strip().lower()
+        if state and state not in ("running", "idle", "waiting", "stopped"):
+            raise ValueError("unsupported collector state")
+        version = str(b.get("version") or "")[:80]
+        result = str(b.get("result") or "")[:24]
+        file_name = str(b.get("file_name") or "")
+        if file_name:
+            if len(file_name) > 160 or file_name in (".", "..") or "/" in file_name or chr(92) in file_name:
+                raise ValueError("file_name must be a basename")
+            if any(ord(ch) < 32 for ch in file_name):
+                raise ValueError("invalid file_name")
+        sha256 = str(b.get("sha256") or "").lower()
+        size_bytes = b.get("size_bytes")
+        if sha256 and not re.fullmatch(r"[a-f0-9]{64}", sha256):
+            raise ValueError("sha256 must be 64 hex characters")
+        if size_bytes is not None and (type(size_bytes) is not int or size_bytes < 0):
+            raise ValueError("size_bytes must be a non-negative integer")
+        if kind == "file_transfer" and result == "success" and (not sha256 or not size_bytes):
+            raise ValueError("successful file_transfer requires sha256 and positive size_bytes")
+        court_id = str(b.get("court_id") or "")[:80]
+        case_no = str(b.get("case_no") or "")[:90]
+        error_code = str(b.get("error_code") or "")[:80]
+        error_summary = " ".join(str(b.get("error_summary") or "").split())[:240]
+        # Escalation is a queue signal only. Grok polls the existing rung-3 bot API;
+        # normal status, file, recoverable error, and 429 events never call an AI.
+        needs_grok = (kind == "error" and state == "stopped" and b.get("needs_grok") is True)
+        normalized = {"name": name, "event_id": event_id, "kind": kind, "state": state,
+                      "version": version, "result": result, "file_name": file_name,
+                      "sha256": sha256, "size_bytes": size_bytes, "court_id": court_id,
+                      "case_no": case_no, "error_code": error_code,
+                      "error_summary": error_summary, "needs_grok": needs_grok}
+        digest = hashlib.sha256(json.dumps(normalized, ensure_ascii=False, sort_keys=True,
+                                             separators=(",", ":")).encode()).hexdigest()
+        grok_call = None
+        with db() as con:
+            if self._collector_ok(con, name) is None:
+                return self._json(403, {"ok": False, "error": "approved collector token required"})
+            con.execute("BEGIN IMMEDIATE")
+            old = con.execute("SELECT payload_sha256 FROM collector_events WHERE name=? AND event_id=?",
+                              (name, event_id)).fetchone()
+            if old:
+                if not hmac.compare_digest(old["payload_sha256"], digest):
+                    con.rollback()
+                    return self._json(409, {"ok": False, "error": "event_id reused with different content"})
+                con.commit()
+                return self._json(200, {"ok": True, "status": "DUPLICATE_DELIVERY", "event_id": event_id})
+            con.execute("""INSERT INTO collector_events
+                (name,event_id,at,kind,state,version,result,file_name,sha256,size_bytes,court_id,case_no,
+                 error_code,error_summary,payload_sha256,needs_grok)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (name,event_id,now(),kind,state,version,result,file_name,sha256,size_bytes,court_id,
+                 case_no,error_code,error_summary,digest,1 if needs_grok else 0))
+            if needs_grok:
+                grok_call = uuid.uuid4().hex[:16]
+                reason = ("수집기 정지 후 자동 복구 실패: " + (error_code or "UNKNOWN") +
+                          (": " + error_summary if error_summary else ""))[:500]
+                con.execute("""INSERT INTO calls
+                    (id,kind,name,level,created_at,status,reason,goal,previous,input_mode,phone)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (grok_call,"ask",name,3,now(),"pending",reason,
+                     "수집 중단 원인과 안전한 복구 선택지를 검토","자동 복구 실패",
+                     "text",1))
+                audit(con,name,"collector stopped; queued rung-3 Grok review")
+            con.commit()
+        if needs_grok:
+            link = (PUBLIC_URL.rstrip("/") + "/admin#calls") if PUBLIC_URL else ""
+            notify({"type":"collector_stopped","collector":name,"call_id":grok_call,
+                    "error_code":error_code,"reason":error_summary[:200],"link":link})
+        return self._json(200, {"ok": True, "status": "accepted", "event_id": event_id,
+                                "grok_queued": bool(needs_grok)})
 
     def _updates(self, q):
         name = q.get("name", "")
@@ -427,7 +602,7 @@ class Handler(BaseHTTPRequestHandler):
             if r is None:
                 return self._json(403, {"ok": False})
             rev = str(kv_get(con, "rev", "0"))
-            out = {"ok": True, "rev": rev}
+            out = {"ok": True, "rev": rev, "storage_policy": nas_transfer.policy_for(con, name)}
             if q.get("rev", "") == rev:
                 out["unchanged"] = True
             else:
@@ -439,6 +614,11 @@ class Handler(BaseHTTPRequestHandler):
                     # 보급형에는 관제기 단계를 보내지 않음
                     lv = out["ladder"].get("levels", {})
                     lv["3"] = [x for x in lv.get("3", []) if x.get("kind") != "controller"]
+            out["control_policy"] = dispatch_policy.policy(con,name)
+            out["commands"] = collector_control.pull(con,name)
+            out["case_status_v1_only"] = r["type"] == "control"
+            # 승인 프로그램은 설정 rev와 독립적으로 매 요청에 포함한다.
+            # 그래야 수집기가 설정 변경이 없어도 버전 동기화를 확인할 수 있다.
             pr = con.execute("SELECT * FROM programs WHERE approved=1 ORDER BY created_at DESC, rowid DESC LIMIT 1").fetchone()
             if pr:
                 out["program"] = {"version": pr["version"], "file": pr["file"], "sha256": pr["sha256"], "approved": True}
@@ -567,12 +747,17 @@ class Handler(BaseHTTPRequestHandler):
             with db() as con:
                 return self._json(200, {
                     "ok": True, "version": VERSION, "rev": kv_get(con, "rev", "0"),
-                    "collectors": [dict(r) for r in con.execute("SELECT name,type,status,first_seen,last_seen,version,"
+                    "pico_slots": pico_registry.slots(con, admin=True)["slots"],
+                    "collectors": [dict(r) for r in con.execute("SELECT name,type,status,first_seen,last_seen,version,last_state,"
                                      "CASE WHEN token_hash<>'' THEN 1 ELSE 0 END has_access_key FROM collectors ORDER BY name")],
                     "calls": [self._call_row(r, with_shot=r["status"] == "pending") for r in
                               con.execute("SELECT * FROM calls ORDER BY created_at DESC LIMIT 40")],
                     "instructions": [dict(r) for r in con.execute("SELECT * FROM instructions ORDER BY created_at DESC LIMIT 30")],
+                    "collector_commands": collector_control.recent(con),
                     "reports": [dict(r) for r in con.execute("SELECT id,name,at,case_no,task_type,success,needs_human FROM reports ORDER BY id DESC LIMIT 30")],
+                    "collector_events": [dict(r) for r in con.execute(
+                        "SELECT name,event_id,at,kind,state,version,result,file_name,sha256,size_bytes,court_id,case_no,error_code,error_summary,needs_grok "
+                        "FROM collector_events ORDER BY at DESC LIMIT 120")],
                     "sites": kv_get(con, "sites"), "routes": kv_get(con, "routes"), "ladder": kv_get(con, "ladder"),
                     "policy": kv_get(con, "policy"),
                     "defaults": COLLECTOR_DEFAULTS,
@@ -586,6 +771,18 @@ class Handler(BaseHTTPRequestHandler):
         b = self._body()
         if learning.admin_route(self, method, p, q, b):
             return
+        if p == "/api/admin/pico/reserve":
+            n = pico_registry.number(b.get("number"))
+            name = "collector-%02d" % n
+            with db() as con:
+                con.execute("BEGIN IMMEDIATE")
+                if n in pico_registry.accounts(con) or con.execute(
+                        "SELECT 1 FROM pico_links WHERE number=?", (n,)).fetchone():
+                    return self._json(409, {"ok": False, "error": "number already reserved"})
+                con.execute("INSERT INTO collectors(name,type,status,first_seen) VALUES(?,?,?,?)",
+                            (name, "control", "pending", now()))
+                audit(con, "manager", "Pico 2 number reserved #%d" % n)
+            return self._json(200, {"ok": True, "name": name})
         if p == "/api/admin/collector":
             if "token" in b:
                 raise ValueError("issue collector keys with the encrypted local wallet CLI")
@@ -725,3 +922,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
