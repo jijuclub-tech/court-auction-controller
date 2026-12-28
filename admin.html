@@ -135,6 +135,18 @@ td,th{padding:10px 8px}
 </section>
 
 <section id="t_collectors">
+ <div class="card" id="picoRegistry" style="font-size:16px">
+  <h2>피코2 수집기 번호</h2>
+  <p id="picoCounts" aria-live="polite">관제 서버 확인 중</p>
+  <div class="row">
+   <label for="picoNumber">1~100번</label>
+   <select id="picoNumber" style="font-size:16px;max-width:100%;min-height:44px" onchange="showPicoNumber()"></select>
+   <button id="picoReserve" disabled onclick="reservePico()" style="font-size:16px;min-height:44px">번호 예약</button>
+  </div>
+  <p id="picoInfo" aria-live="polite"></p>
+  <details><summary>미등록 번호 보기</summary><p id="picoFree"></p></details>
+ </div>
+
  <div class="card"><h2>수집기</h2>
  <p class="mut">처음 접속한 수집기는 '등록 대기'로 나옵니다. 승인해야 지시·갱신·호출을 주고받습니다. 상태는 수집기가 단계 사이마다 보내는 보고입니다.</p>
  <div id="cols"></div></div>
@@ -352,7 +364,47 @@ async function sendType(id){ const el=$('tx_'+id); const t=el.value; if(!t) retu
 async function answer(id, b){ await api('/api/admin/answer/'+id, b); toast('답을 보냈습니다.'); const e=document.querySelector(`.card[data-id="${id}"]`); if(e)e.remove(); load(); }
 
 /* ---------- collectors ---------- */
+function showPicoNumber(){
+  const n=Number($('picoNumber').value);
+  const slot=S?.pico_slots?.length===100 ? S.pico_slots[n-1] : null;
+  $('picoReserve').disabled=!slot || slot.number!==n || slot.state!=='free';
+  const note={free:'번호를 예약하면 승인 대기 계정이 생성됩니다.',
+    blocked:'승인 상태와 같은 번호의 중복 계정을 확인하세요.',
+    ready:'키 지갑에서 키를 발급한 뒤 Windows 설치기에서 피코2를 등록하세요.',
+    used:'등록된 피코2의 번호입니다. 다른 기기로 덮어쓸 수 없습니다.'};
+  $('picoInfo').textContent=slot ? [slot.accounts.join(', '),note[slot.state]].filter(Boolean).join(' · ') : '등록 상태 미확인';
+}
+function drawPicoNumbers(){
+  const box=$('picoNumber'), keep=box.value;
+  const rows=S?.pico_slots;
+  const valid=Array.isArray(rows) && rows.length===100 && rows.every((s,i)=>s.number===i+1 && Array.isArray(s.accounts));
+  const labels={free:'미등록',ready:'피코 미연결',blocked:'승인 대기·차단·중복',used:'등록됨'};
+  const options=Array.from({length:100},(_,i)=>{
+    const s=valid?rows[i]:null;
+    return (i+1)+'번 · '+(s?labels[s.state]:'미확인');
+  });
+  const signature=JSON.stringify(options);
+  if(box.dataset.version!==signature){
+    box.replaceChildren(...options.map((s,i)=>new Option(s,String(i+1))));
+    if(keep)box.value=keep;
+    box.dataset.version=signature;
+  }
+  const free=valid?rows.filter(s=>s.state==='free').map(s=>s.number):[];
+  $('picoCounts').textContent=valid?
+    '전체 100개 · 피코 등록 '+rows.filter(s=>s.linked).length+'개 · 미등록 번호 '+free.length+'개':'등록 상태 미확인';
+  $('picoFree').textContent=valid?(free.join(', ')||'미등록 번호 없음'):'미확인';
+  if(valid)showPicoNumber();
+  else { $('picoReserve').disabled=true; $('picoInfo').textContent='관제 서버 버전을 확인하세요.'; }
+}
+async function reservePico(){
+  const number=Number($('picoNumber').value);
+  if($('picoReserve').disabled || !confirm(number+'번을 승인 대기로 예약하시겠습니까?'))return;
+  $('picoReserve').disabled=true;
+  try { await api('/api/admin/pico/reserve',{number}); toast(number+'번 예약 완료'); }
+  finally { await load(); }
+}
 function drawCollectors(){
+  drawPicoNumbers();
   $('cols').innerHTML = S.collectors.length ? S.collectors.map(c => {
     let st = {}; try { st = JSON.parse(c.last_state || '{}'); } catch(e) {}
     const fresh = c.last_seen && (Date.now()-Date.parse(c.last_seen)) < 10*60*1000;
@@ -363,15 +415,17 @@ function drawCollectors(){
      <div class="mut">지금: ${esc(({running:'수집 중',idle:'대기'})[st.state]||st.state||'-')} ${st.route?'· 경로 '+esc(st.route):''} ${st.step?'· '+esc(st.step)+'/'+esc(st.steps||'?')+'단계':''}
       ${st.ladder_level?'· AI '+esc(st.ladder_level)+'단계':''} ${st.controller_rev!==undefined?'· 받은 판 '+esc(st.controller_rev):''}</div>
      <div class="row">${c.status!=='approved'?`<button class="go sm" data-n="${esc(c.name)}" onclick="setCol(this.dataset.n,'approved')">승인</button>`:`<button class="sm" data-n="${esc(c.name)}" onclick="setCol(this.dataset.n,'blocked')">차단</button>`}
-      <button class="sm" data-n="${esc(c.name)}" onclick="setToken(this.dataset.n)">수집기 토큰 정하기</button></div></div>`;
+      <button class="sm" data-n="${esc(c.name)}" onclick="setToken(this.dataset.n)">접속 키 확인·발급 안내</button></div></div>`;
   }).join('') : '<p class="mut">아직 접속한 수집기가 없습니다.</p>';
   const names = S.collectors.filter(c=>c.status==='approved').map(c=>c.name);
   const sel = $('oname'), cur = sel.value; sel.innerHTML = names.map(n=>`<option>${esc(n)}</option>`).join(''); if (names.includes(cur)) sel.value = cur;
 }
 async function setCol(name, status){ await api('/api/admin/collector', {name, status}); load(); }
 async function addCollector(){ const n=$('newname').value.trim(); if(!n)return; await api('/api/admin/collector', {name:n, status:'approved', type:$('newtype').value}); $('newname').value=''; load(); }
-async function setToken(name){ const t = prompt(name+' 수집기 토큰 (수집기 관제형 탭에 같은 값을 넣어야 연결됩니다. 비우면 토큰 없이):'); if (t===null) return;
-  await api('/api/admin/collector', {name, status:'approved', token:t}); toast('토큰을 정했습니다.'); }
+function setToken(name){
+  const entry=S.collectors.find(c=>c.name===name);
+  alert(name+' · '+(entry?.has_access_key?'접속 키 발급됨':'접속 키 미발급')+'\n관제 서버의 암호화 키 지갑에서 발급하세요. 이 화면에는 키를 입력하지 않습니다.');
+}
 
 /* ---------- sites ---------- */
 function drawSites(){
