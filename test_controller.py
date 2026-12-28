@@ -42,6 +42,7 @@ class ControllerTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()
         cls.tmp.cleanup()
 
     def call(self, path, body=None, headers=None):
@@ -145,13 +146,15 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((d["decision"], d["text"]), ("type", "Secret#9"))
         d2 = self.call("/api/escalations/%s?name=m1" % cid)[1]
         self.assertNotIn("text", d2)                                   # handed out once
-        raw = open(os.path.join(self.tmp.name, "controller.db"), "rb").read()
+        with open(os.path.join(self.tmp.name, "controller.db"), "rb") as f:
+            raw = f.read()
         self.assertNotIn(b"Secret#9", raw)
 
     def test_07_program_update_only_when_approved(self):
         self.register("p1")
         pkg = os.path.join(self.tmp.name, "updates", "collector_S0331.zip")
-        open(pkg, "wb").write(b"PK test")
+        with open(pkg, "wb") as f:
+            f.write(b"PK test")
         d = self.admin("/api/admin/program", {"version": "S-0.3.31-CONTROL", "file": "collector_S0331.zip", "approved": False})[1]
         u = self.call("/api/collector/updates?name=p1&rev=x")[1]
         self.assertNotIn("program", u)
