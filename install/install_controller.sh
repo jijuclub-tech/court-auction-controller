@@ -14,7 +14,7 @@
 # Needs: Ubuntu with python3 (3.8 or later; Ubuntu 22.04/24.04 have it). No packages are installed.
 set -euo pipefail
 
-VERSION="S-0.1.2-CONTROL+T-v0.2-KEYS"
+VERSION="CONTROL-0.7.3-rc.2+GROK.PICO2.2"
 BRANCH="${BRANCH:-main}"
 RAW="https://raw.githubusercontent.com/jijuclub-tech/court-auction-controller/${BRANCH}"
 APP="/opt/bidguard/court-auction-controller"
@@ -24,7 +24,7 @@ ENVF="${ETC}/controller.env"
 UNIT="/etc/systemd/system/court-auction-controller.service"
 SVC_USER="bidguard-ctl"
 PORT="${PORT:-8770}"
-FILES="controller.py collector_dispatch.py learning.py performance.py site_map_ingest.py site_map_sender.py site_map_backup.py key_wallet.py collector_key_wallet_T_v0_2.py admin.html collector_defaults.json install/uninstall_controller.sh"
+FILES="controller.py grok_direct.py grok_receiver.py auction_coverage.py bot_operations.py collector_control.py collector_mailbox.py dispatch_policy.py nas_transfer.py scoped_dispatch.py server_sync.py pico_registry.py collector_dispatch.py learning.py performance.py site_map_ingest.py site_map_sender.py site_map_backup.py key_wallet.py collector_key_wallet_T_v0_2.py admin.html collector_defaults.json install/uninstall_controller.sh install/check_upgrade.py"
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf '\n[중단] %s\n' "$*" >&2; exit 1; }
@@ -50,9 +50,11 @@ else
     else die "wget 이나 curl 이 필요합니다."; fi
   done
 fi
-python3 -m py_compile "${STAGE}/controller.py" "${STAGE}/collector_dispatch.py" "${STAGE}/learning.py" "${STAGE}/performance.py" "${STAGE}/site_map_ingest.py" "${STAGE}/site_map_sender.py" "${STAGE}/site_map_backup.py" "${STAGE}/key_wallet.py" "${STAGE}/collector_key_wallet_T_v0_2.py" || die "파이썬 프로그램 파일을 읽을 수 없습니다."
+python3 -m py_compile "${STAGE}/controller.py" "${STAGE}/pico_registry.py" "${STAGE}/collector_dispatch.py" "${STAGE}/learning.py" "${STAGE}/performance.py" "${STAGE}/site_map_ingest.py" "${STAGE}/site_map_sender.py" "${STAGE}/site_map_backup.py" "${STAGE}/key_wallet.py" "${STAGE}/collector_key_wallet_T_v0_2.py" || die "파이썬 프로그램 파일을 읽을 수 없습니다."
 python3 -c "import json,sys; json.load(open(sys.argv[1],encoding='utf-8'))" "${STAGE}/collector_defaults.json" \
   || die "collector_defaults.json 이 깨졌습니다."
+
+python3 "$STAGE/check_upgrade.py" "$APP" "$STAGE" "$VERSION" || die "기존 기능 또는 설치 파일 누락. 실행 중인 관제기는 변경하지 않았습니다."
 
 # 1b. Free, audited library for local CLI wallet. Main controller works independently.
 if ! python3 -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' >/dev/null 2>&1; then
@@ -73,10 +75,10 @@ fi
 # 3. stop an older copy, replace program files (data stays)
 if systemctl list-unit-files 2>/dev/null | grep -q '^court-auction-controller.service'; then
   say "이전에 설치된 관제기를 멈춥니다 (자료는 그대로 둡니다)"
-  systemctl stop court-auction-controller.service || true
+  systemctl stop court-auction-controller.service || die "기존 관제기 정지 실패"
 fi
 mkdir -p "$APP" "$DATA" "$ETC"
-find "$APP" -mindepth 1 -maxdepth 1 -type f -delete
+# Replace managed files only. Keep local plugins and recovery files.
 for f in $FILES; do install -m 0644 "${STAGE}/$(basename "$f")" "${APP}/"; done
 chmod 0755 "${APP}/uninstall_controller.sh"
 printf '%s\n' "$VERSION" > "${APP}/VERSION"
@@ -164,10 +166,10 @@ fi
 if [ -d /run/systemd/system ]; then
   ok=""
   for _ in $(seq 1 15); do
-    if python3 - "$PORT" <<'PY' 2>/dev/null; then ok=1; break; fi
+    if python3 - "$PORT" "$VERSION" <<'PY' 2>/dev/null; then ok=1; break; fi
 import json, sys, urllib.request
 d = json.load(urllib.request.urlopen("http://127.0.0.1:%s/api/health" % sys.argv[1], timeout=2))
-sys.exit(0 if d.get("ok") else 1)
+sys.exit(0 if d.get("ok") and d.get("version") == sys.argv[2] else 1)
 PY
     sleep 1
   done
