@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "timezone": "Asia/Seoul",
+  "daily_limit": 360,
+  "limits": {
+    "session_pages": 120,
+    "session_minutes": 16,
+    "delay_seconds": [
+      8,
+      12
+    ],
+    "rest_minutes": 10,
+    "blocked_wait_minutes": 180,
+    "court_gap_seconds": [
+      120,
+      180
+    ]
+  },
+  "budget": {
+    "1": 110,
+    "2": 50,
+    "3": 0,
+    "4": 20,
+    "5": 40,
+    "daytime": 40,
+    "night": 80,
+    "reserve": 20
+  },
+  "schedule_window_days": 14,
+  "media": {
+    "runs_per_court_per_day": 1,
+    "max_items_per_court": 5,
+    "sale_within_days": 7,
+    "max_searches_per_item": 3,
+    "max_searches_per_court": 15,
+    "max_links_per_item": 2,
+    "max_links_per_court": 10,
+    "max_link_checks_per_court": 10,
+    "lookback_days": 7
+  },
+  "trust_removed": false,
+  "budget_status": "제안(한영님 확인 중)"
+}
