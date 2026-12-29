@@ -177,18 +177,57 @@ def compare(before, after, prices, evidence):
                 if not evidence_ok(evidence, k, st, new.get("auction_date")):
                     unverified.append(k)
                     break
+    def details(keys):
+        out = []
+        for k in sorted(set(keys)):
+            old, new = b.get(k), a.get(k)
+            parts = str(k).split("|")
+            out.append({
+                "case_key": k,
+                "court_code": parts[0] if len(parts) == 3 else None,
+                "case_number": parts[1] if len(parts) == 3 else None,
+                "item_number": parts[2] if len(parts) == 3 else None,
+                "before": dict(old) if old is not None else None,
+                "after": dict(new) if new is not None else None,
+            })
+        return out
+
     errors = []
+    error_details = {}
     if len(a) < len(b) or missing:
+        error_details["missing_items"] = details(missing)
         errors.append(f"전체 건수 감소 또는 기존 물건 소실: before={len(b)}, after={len(a)}, missing={len(missing)}")
     if len(after["wins"]) < len(before["wins"]) or wins_changed:
+        error_details["winning_bid_changes"] = details(wins_changed)
         errors.append(f"기존 낙찰가 변경 또는 소실: {len(wins_changed)}건")
     if len(price_changed) > len(b) * 0.10:
+        error_details["min_bid_changes"] = details(price_changed)
         errors.append(f"최저가 변경 {len(price_changed)}건: 전체 {len(b)}건의 10% 초과")
     if price_reverted:
-        errors.append(f"공고 최저가가 목록 최저가로 되돌아감: {len(price_reverted)}건")
+        rev = details(price_reverted)
+        for d in rev:
+            for pair in prices.get(d["case_key"]) or []:
+                if reverted({"min_bid": d["before"].get("min_bid"), "auction_date": d["before"].get("auction_date")},
+                            d["after"], [pair]):
+                    # reverted()의 새 회차 예외는 전체 가격쌍으로 이미 판정했다.
+                    if integer(pair[0]) == integer(d["before"].get("min_bid")) and integer(pair[1]) == integer(d["after"].get("min_bid")):
+                        d["announced_price"] = integer(pair[0])
+                        d["list_price"] = integer(pair[1])
+                        break
+        for d in rev:
+            if "announced_price" not in d:
+                d["announced_price"] = integer(d["before"].get("min_bid"))
+                d["list_price"] = integer(d["after"].get("min_bid"))
+        error_details["min_bid_reverted"] = rev
+        desc = ", ".join(
+            f"{d['case_key']} (반영 전 {d['before'].get('min_bid')} → 반영 후 {d['after'].get('min_bid')}, "
+            f"공고값 {d['announced_price']}, 목록값 {d['list_price']})" for d in rev)
+        errors.append(f"공고 최저가가 목록 최저가로 되돌아감: {len(price_reverted)}건: {desc}")
     if unverified:
+        error_details["unverified_status_changes"] = details(unverified)
         errors.append(f"법원 직접 상태값 근거 없는 취하·취소·기각: {len(unverified)}건")
     return {
+        "error_details": error_details,
         "total_before": len(b), "total_after": len(a),
         "winning_before": len(before["wins"]), "winning_after": len(after["wins"]),
         "winning_changed": len(wins_changed),
@@ -467,6 +506,23 @@ def main():
             def verify():
                 after = snapshot(data)
                 counts, errs = compare(before, after, prices, v["confirmed_status"])
+                shown_items = v.get("price_check_display", {}).get("items") or {}
+                for entries in counts["error_details"].values():
+                    for d in entries:
+                        shown = shown_items.get(d["case_key"]) or {}
+                        if "confirmed_min_bid" in shown:
+                            d["confirmed_min_bid"] = shown["confirmed_min_bid"]
+                        if shown.get("notifyMinmaePrice1"):
+                            d["stored_announced_price"] = shown["notifyMinmaePrice1"]
+                # 앞선 검증에서 나온 상세도 보존한다.
+                accumulated = result.setdefault("error_details", {})
+                for kind, entries in counts["error_details"].items():
+                    existing = accumulated.setdefault(kind, [])
+                    for d in entries:
+                        if d not in existing:
+                            existing.append(d)
+                counts = dict(counts)
+                counts["error_details"] = accumulated
                 result.update(counts)
                 http, codes, meta = health(port)
                 result.update(http=http, http_details=codes)

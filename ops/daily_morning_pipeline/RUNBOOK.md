@@ -108,6 +108,14 @@ CopyFromBox:
 - CSV 상태 열이 숫자이거나 '법원 재확인: 164,000,000원; 공고값 일치; ...' 형식이면 표시를 풀고 첫 금액만 숫자로 보여 준다. 숫자를 확실하게 읽을 수 없으면 '최저가 확인 필요'를 유지한다.
 - s6 지도 CSV 묶음은 `snapshots/map_bundle/`에, s1 진행 파일은 `snapshots/s1_progress/`에 둔다. 지도 daily_sync가 `snapshots/`를 건너뛰기 때문이다. `publish/`에 CSV를 두면 목록 최저가가 지도의 공고 최저가를 덮어쓴다(12/29 리허설에서 5,584건 확인).
 
+## 최저가 재확인 자료와 검사 실패 처리 (2026-12-29)
+
+- 기일별 과거 내역은 현재 지도의 입력으로 쓰지 않는다. naver_auction_map/auction_sources.py는 price_recheck_* 폴더, price_and_schedule_history_* 파일, 기일·기일종류·결과·최저가 열이 있는 CSV/TSV 기일내역을 지도 병합에서 제외한다. 법원 확인 금액은 기존처럼 price_mismatch_*.csv와 min_price_recheck_*.csv에서 읽는다.
+- map_guard.py는 재확인 폴더의 법원 원자료를 검증 근거로 계속 읽는다. 검사 기준과 자동 백업·복원은 유지한다.
+- 반영 검사가 실패하면 결과의 error_details에 검사 종류별 사건번호와 반영 전·후 값이 나온다. 최저가 되돌림은 errors 문장에도 사건번호와 금액이 나온다.
+- 잘못된 자료가 이미 박스의 data/incoming/auction_collected.jsonl에 들어갔으면 원본 파일을 제외하는 것만으로는 복구되지 않는다. collect()가 이전 입력 자료를 유지하기 때문이다. 현재 자료를 먼저 백업하고 정상 백업에서 해당 물건만 복원하며, snapshots/map_guard/reference.jsonl.gz의 해당 상태도 확인한다.
+- 13:52 KST 실패 때 사용한 묶음은 다시 보내지 않는다. 수정 후 새로 만든 묶음만 반영한다.
+
 ## 예상 소요
 
 - `start_morning.sh`: 06:00~07:45, 최대 약 105분(법원 사이 대기 포함).

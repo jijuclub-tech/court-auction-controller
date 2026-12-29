@@ -202,7 +202,8 @@ def scan_saved(map_root, pipe_root=PIPE_ROOT, run_date=None):
     data = Path(map_root) / "data"
     cfg = read_json(data / "daily_sources.json", {}) or {}
     roots = [Path(x).expanduser() for x in cfg.get("roots", [])] or [Path("/workspace/bidguard-shared")]
-    for p in src.discover(roots):
+    # 재확인 원자료는 현재 물건 병합에는 쓰지 않지만, 기존 검증 근거로는 계속 읽는다.
+    for p in src.discover(roots, include_price_recheck=True):
         if p.suffix.lower() not in (".json", ".jsonl"):
             continue
         if str(p).startswith(str(Path(pipe_root)) + os.sep):

@@ -147,5 +147,123 @@ class MapApplyTests(unittest.TestCase):
             a.precheck("2026-12-30",bundle,v)
 
 
+    def load_sources(self):
+        import importlib.util
+        candidates=[HERE.parent/"naver_auction_map"/"auction_sources.py",
+                    Path(pub.MAP_ROOT)/"auction_sources.py"]
+        path=next(p for p in candidates if p.exists())
+        spec=importlib.util.spec_from_file_location("auction_sources_test",path)
+        mod=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def history_csv(self,path):
+        path.parent.mkdir(parents=True,exist_ok=True)
+        with open(path,"w",encoding="utf-8-sig",newline="") as f:
+            w=csv.writer(f)
+            w.writerow(["court_code","법원","사건번호","물건번호","기일","기일종류","최저가","감정가","결과","확인시각"])
+            w.writerow(["B000210","서울중앙지방법원","2026타경1","1","2026.10.16(10:00)","매각기일",
+                        "80000000","200000000","유찰","2026-12-29 13:50:00 KST"])
+
+    def test_history_archives_do_not_overwrite_current_map(self):
+        src=self.load_sources()
+        sources=self.root/"sources";sources.mkdir()
+        data=self.root/"data";(data/"incoming").mkdir(parents=True)
+        current={"case_key":self.k,"court_code":"B000210","case_number":"2026타경1","item_number":"1",
+                 "status":"진행","min_bid":164000000,"appraisal_value":200000000,
+                 "auction_date":"2027-01-05","observed_at":"2026-12-29T12:00:00+09:00"}
+        g.write_jsonl(data/"incoming"/"auction_collected.jsonl",[current])
+        archive=sources/"price_recheck_20261229"
+        history=archive/"price_and_schedule_history_20261229.csv"
+        self.history_csv(history)
+        copied=sources/"renamed_copy.csv"
+        self.history_csv(copied)
+        renamed=sources/"price_and_schedule_history_20261230.csv"
+        self.history_csv(renamed)
+        # 다른 형식으로 저장된 재확인 요약도 현재 물건 입력에서 제외한다.
+        (archive/"summary.json").write_text(json.dumps({
+            "court_code":"B000210","case_number":"2026타경1","item_number":"1",
+            "min_bid":70000000,"status":"유찰","sale_result":"유찰"}),encoding="utf-8")
+        cache=data/"cache.json.gz"
+        # 이전 버전의 CSV 캐시가 있어도 이름만 바꾼 기일내역을 다시 읽는다.
+        import gzip
+        st=copied.stat()
+        with gzip.open(cache,"wt",encoding="utf-8") as f:
+            json.dump({str(copied):{"sig":[st.st_mtime_ns,st.st_size,3],
+                       "rows":[{"court_code":"B000210","case_number":"2026타경1","item_number":"1",
+                                "min_bid":80000000,"status":"유찰","sale_result":"유찰",
+                                "observed_at":"2026-12-29T13:50:00+09:00"}]}},f)
+        for today in ("2026-12-29","2026-12-30"):
+            result=src.collect([sources],data,today=today,cache_path=cache)
+            self.assertEqual(result["errors"],[])
+            self.assertEqual(len(result["items"]),1)
+            row=result["items"][0]
+            self.assertEqual(row["min_bid"],164000000)
+            self.assertEqual(row["status"],"진행")
+            self.assertFalse(row.get("sale_result"))
+            src.save_collection(result,data)
+        self.assertEqual(list(src.discover([archive])),[])
+        self.assertIn(archive/"summary.json",list(src.discover([sources],include_price_recheck=True)))
+
+        # 정상적인 현재 물건 자료는 계속 반영한다.
+        normal=sources/"current.csv"
+        with open(normal,"w",encoding="utf-8",newline="") as f:
+            w=csv.writer(f)
+            w.writerow(["court_code","case_number","item_number","auction_date","min_bid","status","observed_at","address"])
+            w.writerow(["B000210","2026타경1","1","2027-02-05",131200000,"진행","2026-12-30T06:00:00+09:00","서울특별시 중구 시험로 1"])
+        row=src.collect([sources],data,today="2026-12-30",cache_path=cache)["items"][0]
+        self.assertEqual((row["min_bid"],row["auction_date"]),(131200000,"2027-02-05"))
+
+    def test_recheck_archive_remains_verification_evidence(self):
+        src=self.load_sources()
+        sources=self.root/"sources"
+        archive=sources/"price_recheck_20261229";archive.mkdir(parents=True)
+        g.atomic_json(archive/"raw.json",{"boCd":"B000210","userPrintCsNo":"2026타경1","srnSaNo":"20260130000001",
+            "dspslGdsSeq":"1","maeGiil":"20270105","notifyMinmaePrice1":164000000,"minmaePrice":80000000})
+        mp=self.root/"map";(mp/"data").mkdir(parents=True)
+        g.atomic_json(mp/"data"/"daily_sources.json",{"roots":[str(sources)]})
+        with mock.patch.dict(sys.modules,{"auction_sources":src}):
+            prices,_=g.scan_saved(str(mp),str(self.root/"pipeline"),"2026-12-30")
+        self.assertIn([164000000,80000000,"2027-01-05"],prices.get(self.k,[]))
+
+
+    def test_reversion_failure_reports_case_and_values(self):
+        a=load_apply()
+        def snap(rows):
+            return {"rows":rows,"wins":{k:r["winning_bid"] for k,r in rows.items() if r.get("winning_bid")},"version":1}
+        old={"status":"진행","sale_result":None,"min_bid":164000000,"winning_bid":None,"auction_date":"2027-01-05"}
+        pairs={self.k:[[164000000,80000000,"2027-01-05"],[84000000,80000000,"2026-10-16"]]}
+        before=snap({self.k:dict(old)})
+        after=snap({self.k:dict(old,min_bid=80000000)})
+        counts,errors=a.compare(before,after,pairs,{})
+        self.assertEqual(counts["min_bid_reverted"],1)
+        self.assertTrue(any(e.startswith("공고 최저가가 목록 최저가로 되돌아감") for e in errors))
+        for value in ("2026타경1","164000000","80000000"):
+            self.assertIn(value," ".join(errors))
+        d=counts["error_details"]["min_bid_reverted"][0]
+        self.assertEqual(d["case_number"],"2026타경1")
+        self.assertEqual(d["before"]["min_bid"],164000000)
+        self.assertEqual(d["after"]["min_bid"],80000000)
+        self.assertEqual((d["announced_price"],d["list_price"]),(164000000,80000000))
+
+        counts,errors=a.compare(after,before,pairs,{})
+        self.assertEqual(counts["min_bid_reverted"],0)
+        self.assertNotIn("min_bid_reverted",counts["error_details"])
+        counts,errors=a.compare(before,before,pairs,{})
+        self.assertEqual(errors,[])
+        self.assertEqual(counts["error_details"],{})
+
+        # 다른 종류의 검사 실패도 사건번호와 전후 값을 남긴다.
+        before=snap({self.k:dict(old,winning_bid=170000000)})
+        after=snap({self.k:dict(old,min_bid=100000000,winning_bid=None,status="취하",sale_result="취하")})
+        counts,errors=a.compare(before,after,{}, {})
+        self.assertEqual(set(counts["error_details"]),
+                         {"winning_bid_changes","min_bid_changes","unverified_status_changes"})
+        for entries in counts["error_details"].values():
+            self.assertEqual(entries[0]["case_key"],self.k)
+        counts,errors=a.compare(before,snap({}),{}, {})
+        self.assertEqual(counts["error_details"]["missing_items"][0]["before"]["winning_bid"],170000000)
+
+
 if __name__=="__main__":
     unittest.main()
