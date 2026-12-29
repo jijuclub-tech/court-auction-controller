@@ -41,7 +41,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 BASE = "https://www.courtauction.go.kr"
 DLVR = "/pgj/pgj15A/selectDlvrOfdocDtsDtl.on"
 DXDY = "/pgj/pgj15A/selectCsDtlDxdyDts.on"
@@ -498,6 +498,8 @@ class Client:
         })
         if status in (403, 429):
             self._mark_blocked("%s: HTTP %s" % (stage, status))
+        if status is not None and status >= 500:
+            raise Stopped("%s: HTTP %s -> stop (첫 화면/서버 500 규칙: 30분 뒤 한 번만 다시 확인)" % (stage, status))
         if err and status is None:
             self.conn_errors.append(t1)
             self.conn_errors = [x for x in self.conn_errors if t1 - x < 600]
@@ -648,8 +650,8 @@ def main():
     status, stop_reason, rc, checked = "DONE", None, 0, 0
     started = now_str()
     try:
-        if pending:
-            client.warm()
+        # 준비용 첫 화면 GET 은 하지 않는다. s5/court_client.py 와 같이 사건 POST 부터 시작한다.
+        # (v0.1.0 의 GET /pgj/index.on 은 13:02 KST 리치빌 1호에서 HTTP 500)
         for c in pending:
             if a.max_requests and client.requests >= a.max_requests:
                 status, stop_reason = "PARTIAL", "max_requests"

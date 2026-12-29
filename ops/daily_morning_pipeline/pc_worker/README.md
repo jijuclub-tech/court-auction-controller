@@ -33,3 +33,7 @@ python docs_delta_worker.py --cases plans\2026-12-30\split_3ip.json --shard IP1 
 pythonw docs_delta_worker.py --cases plans\2026-12-30\split_3ip.json --shard IP1 --baseline baseline_docs_state.json --deadline 07:45
 python plan_split.py --date 2026-12-30 --date 2027-01-04 --date 2027-01-05 --date 2027-01-06 --write
 ```
+
+## v0.1.1 (2026-12-29 13:07 KST)
+- 13:02:51 KST 리치빌 1호 시험에서 준비 요청 `GET /pgj/index.on` 이 HTTP 500 으로 멈춰 사건 조회를 하지 못했다. `court_client.py`/`s5_docs_delta.py` 는 첫 화면 GET 없이 사건 POST 부터 보내고 12:05~12:18 에 HTTP 200 을 받았다. 그래서 준비 GET 을 없애고 s5 와 같은 POST 부터 시작하게 했다.
+- HTTP 500 이상이면 다음 사건으로 넘어가지 않고 즉시 멈춘다.
