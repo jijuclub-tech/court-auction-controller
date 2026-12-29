@@ -356,6 +356,13 @@ def run_stage1(
                                 for r in rows:
                                     it = cparse.norm_item(r)
                                     it["sale_date_iso"] = _norm_date(it.get("sale_date"))
+                                    # 지도 검증용. 법원 원문의 공고 최저가와 전용 상태값을 보존한다.
+                                    if r.get("notifyMinmaePrice1") not in (None, "", 0, "0"):
+                                        it["announced_min_price"] = r.get("notifyMinmaePrice1")
+                                    from map_guard import direct_status
+                                    ds = direct_status(r)
+                                    if ds:
+                                        it["court_direct_status"] = ds
                                     it["bid_type"] = bid_type
                                     if it.get("item_key"):
                                         prog["items"][it["item_key"]] = it

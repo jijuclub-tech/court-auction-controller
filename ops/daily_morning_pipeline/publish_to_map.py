@@ -29,6 +29,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+from pathlib import Path
 
 PIPE_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, PIPE_ROOT)
@@ -96,45 +97,89 @@ ROUNDING_COURTS = {"B000320"}  # 대구서부지원: 반올림 차이(수백~1,5
 
 
 def _won(x):
-    digits = "".join(ch for ch in str(x or "") if ch.isdigit())
-    return int(digits) if digits else None
+    """숫자 또는 쉼표가 있는 원화 금액만 읽는다. 문장 안의 여러 숫자를 이어 붙이지 않는다."""
+    import re
+    t = str(x if x is not None else "").strip()
+    m = re.fullmatch(r"([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\s*원?", t)
+    if not m:
+        return None
+    n = int(m.group(1).replace(",", ""))
+    return n if n > 0 else None
+
+
+def confirmed_price(status):
+    """'법원 재확인: 164,000,000원; 공고값 일치; 확인 시각 ...'의 첫 금액만 확정값으로 읽는다."""
+    import re
+    t = str(status or "").strip()
+    m = re.match(r"^법원\s*재확인\s*[:：]\s*([^;；]+)(?:[;；](.*))?$", t, re.S)
+    if m:
+        price = _won(m.group(1))
+        rest = (m.group(2) or "").split(";", 1)[0].strip()
+        # 재확인 결과에 불일치나 추가 확인이 적혀 있으면 표시를 유지한다.
+        if any(w.replace(" ", "") in rest.replace(" ", "") for w in ("불일치", "불 일치", "확인 필요", "확인불가", "확인 불가")):
+            return None
+        return price
+    return _won(t)
+
+
+def _price_csv_files():
+    base = Path(PRICE_MISMATCH_CSV)
+    folder = base.parent
+    files = [base] if base.exists() else []
+    files += sorted(f for f in folder.glob("price_mismatch_*.csv") if f != base)
+    files += sorted(folder.glob("min_price_recheck_*.csv"))
+    return files
+
+
+def _resolution_time(st):
+    import re
+    m = re.search(r"확인[ ]*시각[ ]*([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2})", str(st or ""))
+    return m.group(1) if m else ""
 
 
 def price_mismatch_items(snapshot_items=None):
-    """price_mismatch CSV 를 읽는다. 대구서부 반올림 차이는 뺀다.
-    상태 열이 '확인 필요'가 아닌 확인된 값이면 표시를 풀고 그 값을 confirmed_min_bid 로 쓴다.
+    """저장된 최저가 불일치 CSV와 법원 재확인 CSV를 읽기만 한다.
+    명시적인 확정 금액을 읽은 경우에만 표시를 해제한다.
     """
     import csv
-    out, resolved, excluded = [], [], []
-    if not os.path.exists(PRICE_MISMATCH_CSV):
-        return out, resolved, excluded
-    with open(PRICE_MISMATCH_CSV, encoding="utf-8-sig", newline="") as f:
-        for r in csv.DictReader(f):
-            cc = (r.get("court_code") or "").strip()
-            case = (r.get("사건번호") or "").strip()
-            item = (r.get("물건번호") or "").strip()
-            key = f"{cc}|{case}|{item}"
-            a = _won(r.get("공고최저가_notifyMinmaePrice1"))
-            b = _won(r.get("목록최저가_minmaePrice"))
-            rec = {"item_key": key, "court_code": cc, "court": r.get("법원"), "case_no": case, "item_no": item,
-                   "sale_date": r.get("매각기일"), "notifyMinmaePrice1": a, "minmaePrice": b,
-                   "csv_status": (r.get("상태") or "").strip()}
-            if cc in ROUNDING_COURTS and a and b and abs(a - b) < 10000:
-                rec["excluded_reason"] = "반올림 차이"
-                excluded.append(rec)
-                continue
-            st = rec["csv_status"]
-            if st and st != "확인 필요":
-                confirmed = _won(st)
-                rec["flag"] = None
-                rec["confirmed_min_bid"] = confirmed
-                rec["confirmed_text"] = st
-                resolved.append(rec)
-                continue
-            rec["flag"] = "최저가 확인 필요"
-            out.append(rec)
+    records = {}
+    excluded = {}
+    for path in _price_csv_files():
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                cc = (r.get("court_code") or "").strip()
+                case = (r.get("사건번호") or "").strip()
+                item = (r.get("물건번호") or "").strip()
+                if not cc or not case:
+                    continue
+                key = f"{cc}|{case}|{item}"
+                a = _won(r.get("공고최저가_notifyMinmaePrice1") or r.get("공고최저가(notifyMinmaePrice1)"))
+                b = _won(r.get("목록최저가_minmaePrice") or r.get("목록최저가(minmaePrice)"))
+                rec = {"item_key": key, "court_code": cc, "court": r.get("법원"), "case_no": case, "item_no": item,
+                       "sale_date": r.get("매각기일"), "notifyMinmaePrice1": a, "minmaePrice": b,
+                       "csv_status": (r.get("상태") or "").strip(), "csv_file": str(path)}
+                if cc in ROUNDING_COURTS and a and b and abs(a - b) < 10000:
+                    rec["excluded_reason"] = "반올림 차이"
+                    excluded[key] = rec
+                    continue
+                price = confirmed_price(rec["csv_status"])
+                rec["flag"] = None if price else "최저가 확인 필요"
+                if price:
+                    rec["confirmed_min_bid"] = price
+                old = records.get(key)
+                if old is not None:
+                    old_price = old.get("confirmed_min_bid")
+                    if old_price and not price:
+                        continue
+                    if old_price and price:
+                        ot, nt = _resolution_time(old["csv_status"]), _resolution_time(rec["csv_status"])
+                        if ot > nt:
+                            continue
+                records[key] = rec
+    out = [r for r in records.values() if not r.get("confirmed_min_bid")]
+    resolved = [r for r in records.values() if r.get("confirmed_min_bid")]
     srt = lambda xs: sorted(xs, key=lambda x: (x["sale_date"] or "", x["item_key"]))
-    return srt(out), srt(resolved), srt(excluded)
+    return srt(out), srt(resolved), srt([r for k, r in excluded.items() if k not in records])
 
 
 def build_status(run_date):
@@ -236,6 +281,104 @@ def bundle_collected_keys(bundle):
         return {json.loads(l)["case_key"] for l in f.read().decode("utf-8").splitlines() if l.strip()}
 
 
+def prepare_dated_transfer(run_date, bundle, status_path, before_backup):
+    """근거 없는 취하·취소는 지도에 보내지 않는다. 날짜별 전송 파일과 검증 자료를 만든다."""
+    import fcntl
+    import map_guard as guard
+
+    guard_dir = os.path.join(PIPE_ROOT, "snapshots", "map_guard")
+    os.makedirs(guard_dir, exist_ok=True)
+    ledger_path = os.path.join(guard_dir, "status_ledger.json")
+    reference_path = os.path.join(guard_dir, "reference.jsonl.gz")
+    prices, evidence = guard.scan_saved(MAP_ROOT, PIPE_ROOT, run_date)
+
+    import gzip
+    if MAP_ROOT not in sys.path:
+        sys.path.insert(0, MAP_ROOT)
+    lock_path = os.path.join(MAP_DATA, ".daily_sync.lock")
+    with open(lock_path, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("daily sync already running") from exc
+        ledger = guard.read_json(ledger_path, {}) or {}
+        if os.path.exists(reference_path):
+            with gzip.open(reference_path, "rt", encoding="utf-8") as f:
+                reference = {}
+                for line in f:
+                    if line.strip():
+                        r = json.loads(line)
+                        reference[r["case_key"]] = r
+        else:
+            bp = os.path.join(before_backup, "incoming", "auction_collected.jsonl")
+            reference = {r["case_key"]: r for r in guard.load_jsonl(bp)}
+
+        target = os.path.join(MAP_DATA, "incoming", "auction_collected.jsonl")
+        rows = guard.load_jsonl(target)
+        clean, corrected = guard.sanitize_rows(rows, reference, evidence, ledger)
+        if corrected:
+            guard.write_jsonl(target, clean)
+            try:
+                import pipeline
+                pipeline.build(__import__("pathlib").Path(MAP_DATA), reason="morning_status_guard")
+            except Exception:
+                # 다음 실행에서 다시 보정할 수 있도록 현재 백업 상태를 보존하고 중단한다.
+                raise
+            import daily_sync
+            daily_sync.export_bundle(__import__("pathlib").Path(MAP_DATA), bundle)
+
+        guard.atomic_json(ledger_path, ledger)
+        # 다음에 비교할 안전한 상태. 상태 필드만 보관한다.
+        ref_out = dict(reference)
+        for r in clean:
+            ref_out[r["case_key"]] = {k: r.get(k) for k in ("case_key", "status", "sale_result", "auction_date")}
+        tmp = reference_path + ".tmp"
+        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=3) as f:
+            for k in sorted(ref_out):
+                r = ref_out[k]
+                f.write(json.dumps({x: r.get(x) for x in ("case_key", "status", "sale_result", "auction_date")},
+                                   ensure_ascii=False, separators=(",", ":")) + "\n")
+        os.replace(tmp, reference_path)
+
+    dated = os.path.join(TRANSFER_DIR, run_date)
+    os.makedirs(dated, exist_ok=True)
+    tb = os.path.join(dated, "morning_bundle.tar.gz")
+    shutil.copy2(bundle, tb + ".tmp")
+
+    status = guard.read_json(status_path)
+    display_path = os.path.join(PUB_DIR, "price_check_display.json")
+    display = guard.read_json(display_path)
+    manifest_items = {}
+    with tarfile.open(tb + ".tmp", "r:gz") as tf:
+        manifest_items = json.load(tf.extractfile("bundle_manifest.json"))
+    verification = {
+        "format": 1,
+        "run_date": run_date,
+        "generated_at": now_str(),
+        "bundle_sha256": sha256(tb + ".tmp"),
+        "bundle_files": manifest_items,
+        "morning_status": status,
+        "price_check_display": display,
+        "price_pairs": prices,
+        "confirmed_status": evidence,
+        "blocked_status_count": len(corrected),
+    }
+    tv = os.path.join(dated, "verification.json")
+    # 먼저 기존 검증 파일을 무효화하지 않도록, 검증값이 맞지 않으면 DREAMSYS가 가져오기 전에 멈춘다.
+    os.replace(tb + ".tmp", tb)
+    guard.atomic_json(tv, verification, compact=True)
+    return {
+        "bundle": tb,
+        "verification": tv,
+        "sha256": verification["bundle_sha256"],
+        "verification_sha256": sha256(tv),
+        "blocked_status_count": len(corrected),
+        "blocked_status": corrected,
+        "confirmed_status_items": len(evidence),
+        "price_pair_items": len(prices),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="Prepare morning pipeline map bundle (box side). No court requests.")
     ap.add_argument("--date", required=True)
@@ -301,16 +444,30 @@ def main():
         report["abort"] = "묶음 생성 뒤 건수 감소 또는 낙찰가 소실"
         print(json.dumps(report, ensure_ascii=False, indent=1))
         return 5
+    try:
+        transfer = prepare_dated_transfer(a.date, bundle, status_path, report["box_backup"])
+    except Exception as exc:
+        report["ok"] = False
+        report["abort"] = f"상태 근거 확인 또는 전송 파일 생성 실패: {type(exc).__name__}: {exc}"
+        print(json.dumps(report, ensure_ascii=False, indent=1))
+        return 6
+    report["transfer"] = transfer
+    final = db_stats(os.path.join(MAP_DATA, "map_items.sqlite"))
+    if final["total_items"] < before["total_items"] or any(
+            final["winning"].get(k) != v for k, v in before["winning"].items()):
+        report["ok"] = False
+        report["abort"] = "상태 보정 뒤 건수 감소 또는 낙찰가 변경"
+        print(json.dumps(report, ensure_ascii=False, indent=1))
+        return 7
     latest = os.path.join(TRANSFER_DIR, "morning_latest.tar.gz")
     shutil.copy2(bundle, latest + ".tmp")
     os.replace(latest + ".tmp", latest)
     report["bundle"] = {"path": bundle, "latest": latest, "sha256": sha256(bundle), "bytes": os.path.getsize(bundle)}
     report["box_final"] = {k: final[k] for k in ("total_items", "data_version", "winning_count")}
     report["dreamsys_next"] = [
-        f"DREAMSYS 백업: {DREAMSYS_MAP}/backup_morning_<시각>/ 에 data 와 코드 복사",
-        f"묶음과 상태 파일을 DREAMSYS /home/jijuclub/ 로 복사",
-        f"cd {DREAMSYS_MAP} && deploy/daily_map_sync.sh --import-bundle /home/jijuclub/morning_pipeline_latest.tar.gz",
-        "확인: curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8796/ ; curl -s http://127.0.0.1:8796/api/v1/meta",
+        f"CopyFromBox: {transfer['bundle']} -> /home/jijuclub/morning_{a.date}.tar.gz",
+        f"CopyFromBox: {transfer['verification']} -> /home/jijuclub/morning_{a.date}.verification.json",
+        f"bash {DREAMSYS_MAP}/apply_morning_bundle.sh {a.date}",
     ]
     report["ok"] = True
     report["finished_at"] = now_str()

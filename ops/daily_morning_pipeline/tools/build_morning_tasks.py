@@ -162,7 +162,7 @@ def central_changes(pipe, d):
         data = cached_json(p)
         for r in data.get("records") or []:
             # 목록이탈·기일변경은 1차 변경분에서 이미 읽는다.
-            if r.get("source") != "live_item_flag":
+            if r.get("source") not in ("live_item_flag", "court_schedule", "court_hearing"):
                 continue
             add(p, data, r, "4", "변경", "특수 상태 의심", None,
                 {"event_type": r.get("event_type"), "confirmed": False},

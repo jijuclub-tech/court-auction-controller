@@ -133,6 +133,45 @@ def run_stage4(run_date: str, dry_run: bool = False) -> dict:
                 "reason": remark[:200] or f"stop_flag={stop_flag}",
             })
 
+    # 비고에 포함된 단어는 경매 자체의 취하·취소 근거가 아니다 (예: 유치권 신고 취하, 건축허가 취소).
+    # 검토용 의심 기록으로만 남기고, 지도에는 법원이 직접 준 상태값만 확정 변경으로 보낸다.
+    suspected = {"WITHDRAWN", "CANCELLED", "DISMISSED", "REJECTED"}
+    for rec in records:
+        if rec.get("source") == "live_item_flag" and rec.get("event_type") in suspected:
+            rec["suspected_event_type"] = rec["event_type"]
+            rec["event_type"] = rec["event_type"] + "_SUSPECTED"
+            rec["confirmed"] = False
+
+    from map_guard import pipeline_evidence, key_of, matches
+    evidence = pipeline_evidence(PIPE_ROOT, run_date)
+    reversed_types = {"취하": "WITHDRAWN", "취소": "CANCELLED", "기각": "REJECTED"}
+    current_items = dict(items)
+    if not current_items:
+        progress = os.path.join(SNAP_DIR, "s1_progress", f"s1_progress_{run_date}.json")
+        if os.path.exists(progress):
+            with open(progress, encoding="utf-8") as f:
+                current_items = json.load(f).get("items") or {}
+    else:
+        progress = os.path.join(SNAP_DIR, "s1_progress", f"s1_progress_{run_date}.json")
+        if os.path.exists(progress):
+            with open(progress, encoding="utf-8") as f:
+                for ik, it in (json.load(f).get("items") or {}).items():
+                    current_items[ik] = it
+    for key, it in current_items.items():
+        for st, et in reversed_types.items():
+            sd = it.get("sale_date_iso") or it.get("sale_date")
+            k = key_of(it)
+            if matches(evidence, k, st, sd):
+                proof = next(e for e in evidence[k] if e["status"] == st and matches({k: [e]}, k, st, sd))
+                records.append({
+                    "event_type": et, "source": proof["source"], "confirmed": True,
+                    "item_key": key, "court_code": it.get("court_code"), "court": it.get("court"),
+                    "case_no": it.get("case_no"), "item_no": it.get("item_no"),
+                    "prev_sale_date": it.get("sale_date_iso"), "new_sale_date": it.get("sale_date_iso"),
+                    "address": it.get("address"), "reason": f"{proof['field']}={proof['value']}",
+                    "evidence": proof,
+                })
+
     # 4. Court notice cancellations (if calendar mode ran)
     notice_cancels = [n for n in notices if (n.get("cancel_count") or 0) > 0]
 
@@ -159,7 +198,7 @@ def run_stage4(run_date: str, dry_run: bool = False) -> dict:
             }, f, ensure_ascii=False, indent=2)
         fieldnames = ["event_type", "source", "item_key", "court_code", "court", "case_no", "item_no", "prev_sale_date", "new_sale_date", "address", "reason"]
         with open(out_csv, "w", encoding="utf-8-sig", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=fieldnames)
+            w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
             w.writeheader()
             w.writerows(records)
         md = [
