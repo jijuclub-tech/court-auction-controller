@@ -121,3 +121,31 @@ CopyFromBox:
 - `start_morning.sh`: 06:00~07:45, 최대 약 105분(법원 사이 대기 포함).
 - `publish_morning.sh`: 박스 쪽 약 1분(12/29 56초). DREAMSYS 복사·가져오기 약 1분(12/29 적용 스크립트 22초).
 - `resume_after08.sh`: 남은 법원 수에 따라 다름. 법원 하나당 대기 2~3분 + 조회.
+
+## 공인 IP 3곳 분산 (2026-12-30 준비, 2026-12-29 작성)
+
+대상 IP: 박스(1·2·4차 법원 조회), 1호 `121.152.189.253`(5차), 리치빌 1호 `116.41.118.161`(5차).
+같은 IP의 다른 PC는 06~08시에 법원에 접속하지 않는다. `121.152.189.253`에서는 1호만 맡고 14호는 쉰다. `116.41.118.161`에서는 리치빌 1호만 맡고 리치빌 2호 수집기는 사건 경계에서 쉰다. 4·5·6·8·10호는 쓰지 않는다.
+
+배정 파일: `pc_worker/plans/<날짜>/assign_3ip_morning.json` (`python3 pc_worker/assign_3ip_morning.py --date <날짜> --write`).
+12/30 배정(12/29 12:05 일정 스냅샷, 315사건): 1호 167건(안산지원 117 + 고양지원 50), 리치빌 1호 148건(의정부지방법원 99 + 고양지원 49), 박스 5차 0건. 중복 0, 누락 0.
+박스는 1·2차를 먼저 하므로 5차 몫을 주지 않았다. 박스가 5차를 맡으면 늦게 시작해 08시 전에 못 끝낼 수 있다.
+
+이 배정 파일이 있으면 `start_morning.sh`, `resume_after08.sh`는 박스 중앙 5차(20건)를 건너뛰고, 세 스크립트 모두 `pc_worker/results/<날짜>/`에 복사된 IP별 결과를 합친다(`pc_worker/merge_shards.py`). 배정 파일이 없으면 이전과 똑같이 동작한다.
+
+### 시각별
+
+| 시각 | 할 일 |
+|---|---|
+| 05:45 | 리치빌 2호: `morning_pause_collector.ps1 -Action Place` (CASE_BOUNDARY_STOP, 사건 경계에서 멈출 때까지 기다림, 강제 종료 없음). 1호·14호: `morning_pause_alternating.ps1 -Action Place` (수집기가 멈춘 뒤 TRIAL_OVERRIDE_STOP) |
+| 06:00 | 박스 `bash start_morning.sh`. 리치빌 1호 `run_shard_pc.ps1 -Shard RICH1`. 1호 `run_shard_pc.ps1 -Shard HO1`. 리치빌 2호 수집기가 멈췄는지 확인한 뒤 리치빌 1호를 시작한다 |
+| 07:45 | IP별 결과 폴더(`morning_<날짜>`)를 박스 `pc_worker/results/<날짜>/<IP>/`로 복사한 뒤 `bash publish_morning.sh`와 DREAMSYS 반영 |
+| 08:00 | 리치빌 2호 `-Action Release`, 1호·14호 `-Action Release`. 08시 이후 못 끝낸 IP는 자기 남은 사건만 `run_shard_pc.ps1 -Shard <IP> -After08`로 이어받는다 |
+| 08:05 | `bash resume_after08.sh` 뒤 결과를 합쳐 다시 반영 |
+| 08:10 | PC 안 안전장치 `-Action Safety`: 우리가 둔 정지 파일이 남아 있으면 치우고, 수집기가 없으면 다시 켠다(교대 PC는 교대 규칙을 따름) |
+| 09:30 | 08시 이후 이어받기 결과를 다시 합치고 반영 |
+
+한 IP가 차단되면 그 IP는 30분 쉬고, 남은 사건은 다른 IP로 옮기지 않고 08시 뒤 같은 IP가 이어받는다. 우회하지 않는다.
+법원과 법원 사이는 120~180초 쉰다(`run_shard.py`).
+
+모의 시험: `python3 pc_worker/tests_offline_3ip.py` (법원 접속 없음).

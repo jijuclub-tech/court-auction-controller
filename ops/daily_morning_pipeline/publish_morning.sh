@@ -19,6 +19,15 @@ exec 9>"runs/.publish_morning.lock"
 if ! flock -n 9; then echo "이미 실행 중" | tee -a "$LOG"; exit 75; fi
 {
   echo "$(date '+%F %T KST') publish_morning date=$DATE dry_run=$DRY"
+  PLAN="pc_worker/plans/${DATE}/assign_3ip_morning.json"
+  if [ -f "$PLAN" ]; then
+    # 07:45: 복사되어 온 IP별 5차 결과를 먼저 합친 뒤 S6를 다시 만든다.
+    if [ "$DRY" = 1 ]; then
+      python3 pc_worker/merge_shards.py --date "$DATE" --plan "$PLAN" --results-dir "pc_worker/results/$DATE" || true
+    else
+      python3 pc_worker/merge_shards.py --date "$DATE" --plan "$PLAN" --results-dir "pc_worker/results/$DATE" --write || true
+    fi
+  fi
   if [ "$DRY" = 1 ]; then
     python3 run_morning.py --date "$DATE" --phase morning --steps 6 --dry-run
     python3 publish_to_map.py --date "$DATE" --dry-run

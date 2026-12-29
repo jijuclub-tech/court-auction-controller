@@ -23,14 +23,28 @@ if ! flock -n 9; then
 fi
 HM=$((10#$(date +%H%M)))
 ARGS=(--date "$DATE" --phase morning --steps 1,2,3,4,5,6 --s1-max-pages 110 --s5-limit 20)
+# 3 IP 배정 파일이 있으면 5차는 IP별 작업자(pc_worker)가 맡는다. 박스 중앙 s5(20건)는 같은 사건을 다시 보지 않도록 뺀다.
+PLAN="pc_worker/plans/${DATE}/assign_3ip_morning.json"
+STEPS_NO5=0
+if [ -f "$PLAN" ]; then STEPS_NO5=1; ARGS=(--date "$DATE" --phase morning --steps 1,2,3,4,6 --s1-max-pages 110); fi
 if [ "$DRY" = 1 ]; then ARGS+=(--dry-run); fi
 {
   echo "$(date '+%F %T KST') start_morning date=$DATE dry_run=$DRY"
   if [ "$DRY" = 0 ] && { [ "$HM" -ge 745 ] && [ "$HM" -lt 800 ]; }; then
     echo "07:45~08:00 반영 구간: 법원 조회 없이 S6만 실행"
     ARGS=(--date "$DATE" --phase morning --steps 6)
+  elif [ "$STEPS_NO5" = 1 ]; then
+    echo "3 IP 배정 사용: $PLAN (중앙 s5 제외)"
   fi
   python3 run_morning.py "${ARGS[@]}" "${EXTRA[@]}"
+  if [ "$STEPS_NO5" = 1 ]; then
+    if [ "$DRY" = 1 ]; then
+      python3 pc_worker/merge_shards.py --date "$DATE" --plan "$PLAN" --results-dir "pc_worker/results/$DATE" || true
+    else
+      python3 pc_worker/merge_shards.py --date "$DATE" --plan "$PLAN" --results-dir "pc_worker/results/$DATE" --write || true
+      python3 run_morning.py --date "$DATE" --phase morning --steps 6
+    fi
+  fi
   if [ "$DRY" = 1 ]; then
     python3 publish_to_map.py --date "$DATE" --dry-run
   else
