@@ -117,6 +117,13 @@ def morning_collection_paused(now: datetime.datetime = None) -> bool:
     return (7 * 60 + 45) <= m < (8 * 60)
 
 
+def morning_new_court_closed(now: datetime.datetime = None) -> bool:
+    """07:40~08:00 KST: 새 법원 조회를 시작하지 않는다. 이미 조회 중인 법원은 07:45까지 이어서 조회한다."""
+    now = now or now_kst()
+    m = now.hour * 60 + now.minute
+    return (7 * 60 + 40) <= m < (8 * 60)
+
+
 def trust_removed() -> bool:
     p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pipeline_config.json")
     try:
@@ -315,6 +322,18 @@ class CourtSiteClient:
             return {"status": 200, "data": {}, "dry_run": True}
 
         self._check_cooldowns()
+        if self.enforce_morning_pause and morning_new_court_closed() and not morning_collection_paused():
+            if nationwide:
+                _nc = ""
+            elif court_code:
+                _nc = str(court_code).strip()
+            else:
+                _nc = extract_court_code(payload)
+            _prev = self._state.get("last_court_code") or ""
+            # 법원별 요청이 직전 법원과 다른 법원이면 '새 법원'으로 보고 시작하지 않는다.
+            # 전국 조회(s1)는 법원 이동이 아니므로 07:45 중단 규칙만 적용한다.
+            if _nc and _nc != _prev:
+                raise CourtStopError("07:40 KST 이후 새 법원 조회 시작 금지: 남은 법원은 미확인으로 두고 08:00 이후 이어받는다")
         if self.enforce_morning_pause and morning_collection_paused():
             raise CourtStopError("morning publish window 07:45-08:00 KST: court requests paused; unfinished courts stay 미확인")
         if self.daily_count() >= DAILY_MAX_PAGES:

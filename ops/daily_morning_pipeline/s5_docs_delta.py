@@ -67,7 +67,7 @@ def _find_alert_hits(rows: list) -> list:
 def run_stage5(
     run_date: str,
     horizon_days: int = 0,
-    limit: int = 10,
+    limit: int = 20,
     court_code: str = None,
     include_dxdy: bool = True,
     dry_run: bool = False,
@@ -120,6 +120,17 @@ def run_stage5(
         cases.values(),
         key=lambda x: (court_first[x["court_code"]], court_count[x["court_code"]], x["court_code"], x["sale_date"], x["case_key"]),
     )
+    # court_queue 의 5차 법원 순서(before_08 → after_08)가 있으면 그 순서로 법원을 돈다.
+    court_order_source = "default"
+    try:
+        from queue_plan import stage_court_order
+        _qo = stage_court_order(run_date, "5")
+        if _qo:
+            _rank = {c: i for i, c in enumerate(_qo)}
+            ordered = sorted(ordered, key=lambda x: (_rank.get(x["court_code"], len(_rank)),))
+            court_order_source = "court_queue"
+    except Exception:
+        pass
     total_candidates = len(ordered)
     # 이어받기: 오늘 이미 점검한 사건은 건너뛴다.
     done_path = os.path.join(PIPE_ROOT, "state", f"s5_checked_{run_date}.json")
@@ -141,7 +152,18 @@ def run_stage5(
                 picked.append(c)
                 seen_c[c["court_code"]] = n + 1
         target_cases = picked
+    # 하루 합계: 5차 40페이지(사건당 2페이지 = 20건). 같은 날 이미 점검한 사건 수를 뺀다.
+    done_today_path = os.path.join(PIPE_ROOT, "state", f"s5_checked_{run_date}.json")
+    checked_today = 0
+    if os.path.exists(done_today_path):
+        try:
+            with open(done_today_path, encoding="utf-8") as f:
+                checked_today = len(set(json.load(f).get("checked_case_keys") or []))
+        except Exception:
+            checked_today = 0
+    daily_case_cap = 20
     if limit and limit > 0:
+        limit = min(limit, max(0, daily_case_cap - checked_today)) if limit <= daily_case_cap else limit
         target_cases = target_cases[:limit]
 
     prev_state = _load_docs_state()
@@ -310,7 +332,7 @@ def main():
     ap = argparse.ArgumentParser(description="Stage 5: Delta check for documents/deliveries/hearings")
     ap.add_argument("--date", default=today_kst(), help="Run date YYYY-MM-DD (KST)")
     ap.add_argument("--horizon", type=int, default=0, help="Days ahead from run_date (default 0 = today only)")
-    ap.add_argument("--limit", type=int, default=10, help="Max cases to check in this invocation (0 = all)")
+    ap.add_argument("--limit", type=int, default=20, help="Max cases to check in this invocation (0 = all)")
     ap.add_argument("--court-code", default=None, help="Filter to a single court code")
     ap.add_argument("--no-dxdy", action="store_true", help="Skip DXDY hearing check (DLVR only)")
     ap.add_argument("--per-court-limit", type=int, default=0, help="Max cases per court (0 = no limit)")

@@ -184,7 +184,9 @@ BID_TYPES = ("000331", "000332")
 
 
 def _progress_path(run_date: str) -> str:
-    return os.path.join(STATE_DIR, f"s1_progress_{run_date}.json")
+    # snapshots/ 는 지도 daily_sync 가 건너뛴다. 진행 파일의 목록 최저가가 지도 공고 최저가를 덮지 않게 여기 둔다.
+    os.makedirs(os.path.join(PIPE_ROOT, "snapshots", "s1_progress"), exist_ok=True)
+    return os.path.join(PIPE_ROOT, "snapshots", "s1_progress", f"s1_progress_{run_date}.json")
 
 
 def _load_progress(run_date: str) -> dict:
@@ -249,6 +251,12 @@ def run_stage1(
     d_end = d_start + datetime.timedelta(days=days)
     d_live_end = d_start + datetime.timedelta(days=(refresh_days if refresh_days is not None else days))
     live_dates = _date_list(d_start, d_live_end)
+    # court_queue/<날짜>.json 의 s1_nationwide_by_date 순서가 있으면 그 순서로 조회한다.
+    try:
+        from queue_plan import s1_date_order
+        live_dates = s1_date_order(run_date, live_dates)
+    except Exception:
+        pass
 
     prev_src, prev_items = load_previous_snapshot(run_date)
     errors = []
@@ -260,6 +268,9 @@ def run_stage1(
     prog = _load_progress(run_date) if (resume and not dry_run) else {"run_date": run_date, "dates": {}, "items": {}}
     prog.setdefault("dates", {})
     prog.setdefault("items", {})
+    # 하루 합계 110페이지: 같은 날 앞선 실행(아침)에서 쓴 페이지를 빼고 남은 만큼만 쓴다(08시 이후 이어받기 포함).
+    pages_used_before = int(prog.get("pages_used") or 0) if not dry_run else 0
+    pages_allowed = max(0, int(max_pages) - pages_used_before)
 
     if not dry_run:
         factory = client_factory or (lambda: CourtSiteClient(range_tag=f"s1-schedule-{run_date}", dry_run=False))
@@ -270,7 +281,7 @@ def run_stage1(
                     months = sorted({d_start.strftime("%Y%m"), d_end.strftime("%Y%m")})
                     for ym in months:
                         for bot_no, (code, name) in sorted(COURTS.items()):
-                            if client.requests_made >= max_pages:
+                            if client.requests_made >= pages_allowed:
                                 break
                             try:
                                 js = client.post_json(
@@ -308,8 +319,9 @@ def run_stage1(
                             if bst.get("done"):
                                 continue
                             while True:
-                                if client.requests_made >= max_pages:
-                                    stopped_reason = f"reached max_pages={max_pages} at {day} {bid_type} p{bst['next_page']}"
+                                if client.requests_made >= pages_allowed:
+                                    stopped_reason = (f"reached daily s1 max_pages={max_pages} "
+                                                      f"(used before={pages_used_before}) at {day} {bid_type} p{bst['next_page']}")
                                     errors.append(stopped_reason)
                                     raise _StopFetch()
                                 if pages_since_rest >= split_pages:
@@ -371,6 +383,7 @@ def run_stage1(
         except CourtStopError as e:
             errors.append(str(e))
             stopped_reason = str(e)
+        prog["pages_used"] = pages_used_before + int(requests_made or 0)
         _save_progress(run_date, prog)
 
     if dry_run:
@@ -446,6 +459,10 @@ def run_stage1(
         "split_rests": split_rests,
         "max_pages": max_pages,
         "query_unit": "nationwide_by_sale_date",
+        "date_order": list(live_dates),
+        "pages_used_before": pages_used_before,
+        "pages_allowed_this_run": pages_allowed,
+        "pages_used_today": (pages_used_before + int(requests_made or 0)) if not dry_run else 0,
     }
 
     snap_obj = {

@@ -29,6 +29,9 @@ DIFF_DIR = os.path.join(PIPE_ROOT, "diffs")
 CHANGES_DIR = os.path.join(PIPE_ROOT, "changes")
 DELTA_DIR = os.path.join(PIPE_ROOT, "docs_delta")
 PUB_DIR = os.path.join(PIPE_ROOT, "publish")
+# 지도 daily_sync 는 snapshots/ 를 파생 자료로 건너뛴다. CSV 묶음의 min_price 는 목록 최저가라서
+# 지도에 들어가면 공고 최저가를 덮어쓴다(12/29 리허설에서 5,584건 변경 확인). 그래서 여기 둔다.
+MAP_BUNDLE_DIR = os.path.join(PIPE_ROOT, "snapshots", "map_bundle")
 WINNING_BIDS_DIR = "/workspace/bidguard-shared/ops/auction_dual_15d/winning_bids"
 MAP_INCOMING_DIR = "/workspace/bidguard-shared/ops/naver_auction_map/data/incoming"
 
@@ -48,6 +51,25 @@ def run_stage6(run_date: str, push_incoming: bool = False, dry_run: bool = False
     t0 = time.time()
     os.makedirs(PUB_DIR, exist_ok=True)
     yesterday = (datetime.date.fromisoformat(run_date) - datetime.timedelta(days=1)).isoformat()
+    # s2가 확인한 직전 매각일(월요일·휴일 대응). 기록이 없으면 court_queue, 그것도 없으면 어제.
+    sale_date_source = "yesterday"
+    cp = os.path.join(PIPE_ROOT, "state", f"s2_confirmed_{run_date}.json")
+    if os.path.exists(cp):
+        try:
+            with open(cp, encoding="utf-8") as f:
+                _sd = json.load(f).get("sale_date")
+            if _sd and _sd < run_date:
+                yesterday, sale_date_source = _sd, "s2_confirmed"
+        except Exception:
+            pass
+    if sale_date_source == "yesterday":
+        try:
+            from queue_plan import previous_sale_date
+            _sd = previous_sale_date(run_date)
+            if _sd and _sd < run_date:
+                yesterday, sale_date_source = _sd, "court_queue"
+        except Exception:
+            pass
 
     snap_path = os.path.join(SNAP_DIR, f"schedule_{run_date}.json")
     diff_path = os.path.join(DIFF_DIR, f"schedule_diff_{run_date}.json")
@@ -96,7 +118,8 @@ def run_stage6(run_date: str, push_incoming: bool = False, dry_run: bool = False
             wb_summary = (json.load(f)).get("summary") or {}
 
     # 1. Build map bundle CSV
-    map_csv_path = os.path.join(PUB_DIR, f"map_bundle_{run_date}.csv")
+    os.makedirs(MAP_BUNDLE_DIR, exist_ok=True)
+    map_csv_path = os.path.join(MAP_BUNDLE_DIR, f"map_bundle_{run_date}.csv")
     map_rows = []
     for it in sorted(items.values(), key=lambda x: (x.get("sale_date_iso") or "", x.get("item_key") or "")):
         map_rows.append({
@@ -124,6 +147,8 @@ def run_stage6(run_date: str, push_incoming: bool = False, dry_run: bool = False
     feed_payload = {
         "run_date": run_date,
         "yesterday_sale_date": yesterday,
+        "previous_sale_date": yesterday,
+        "previous_sale_date_source": sale_date_source,
         "schedule_items_count": len(map_rows),
         "schedule_diff": diff_counts,
         "winning_bids_summary": wb_summary,

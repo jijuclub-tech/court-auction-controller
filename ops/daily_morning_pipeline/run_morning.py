@@ -39,7 +39,7 @@ def main():
     ap.add_argument("--s2-no-reuse", action="store_true")
     ap.add_argument("--s2-verify-one", action="store_true")
     ap.add_argument("--s5-horizon", type=int, default=0)
-    ap.add_argument("--s5-limit", type=int, default=10)
+    ap.add_argument("--s5-limit", type=int, default=20, help="5차 사건 수 상한(사건당 2페이지, 20건=40페이지)")
     ap.add_argument("--s6-push-incoming", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()

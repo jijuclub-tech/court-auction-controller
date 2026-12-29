@@ -123,6 +123,19 @@ def order_courts_by_size(courts: list, sale_date: str) -> list:
     return sorted(courts, key=lambda c: (counts.get(c, 0), c))
 
 
+def _write_s2_confirmed(run_date, sale_date, source, pending, total):
+    """s2가 확인한 직전 매각일을 s6가 읽을 수 있게 기록한다."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    p = os.path.join(STATE_DIR, f"s2_confirmed_{run_date}.json")
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"run_date": run_date, "sale_date": sale_date, "sale_date_source": source,
+                   "pending_courts": pending, "total_items": total, "updated_at": now_kst_str(),
+                   "result_file": os.path.join(WINNING_BIDS_DIR, f"winning_bids_{sale_date}.json")},
+                  f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+
+
 def run_stage2(
     run_date: str,
     sale_date: str = None,
@@ -135,8 +148,21 @@ def run_stage2(
     os.makedirs(WINNING_BIDS_DIR, exist_ok=True)
 
     d_run = datetime.date.fromisoformat(run_date)
+    sale_date_source = "argument" if sale_date else None
+    if not sale_date:
+        # 직전 매각일: court_queue/<날짜>.json 의 previous_sale_date (월요일·휴일 다음 날 대응)
+        try:
+            from queue_plan import previous_sale_date
+            sale_date = previous_sale_date(run_date)
+        except Exception:
+            sale_date = None
+        sale_date_source = "court_queue" if sale_date else None
     if not sale_date:
         sale_date = (d_run - datetime.timedelta(days=1)).isoformat()
+        sale_date_source = "yesterday"
+    if sale_date >= run_date:
+        sale_date = (d_run - datetime.timedelta(days=1)).isoformat()
+        sale_date_source = "yesterday"
     sale_ymd = sale_date.replace("-", "")
 
     out_json = os.path.join(WINNING_BIDS_DIR, f"winning_bids_{sale_date}.json")
@@ -146,6 +172,15 @@ def run_stage2(
 
     target_courts = find_target_courts(sale_date)
     target_courts = order_courts_by_size(target_courts, sale_date)
+    court_order_source = "size"
+    try:
+        from queue_plan import stage_court_order, reorder_courts
+        _qo = stage_court_order(run_date, "2")
+        if _qo:
+            target_courts = reorder_courts(target_courts, _qo)
+            court_order_source = "court_queue"
+    except Exception:
+        pass
     requests_made = 0
     errors = []
 
@@ -192,6 +227,8 @@ def run_stage2(
             except Exception as e:
                 errors.append(f"verify {probe_code}: {e}")
         summary = existing.get("summary") or {}
+        if not dry_run:
+            _write_s2_confirmed(run_date, sale_date, sale_date_source, [], None)
         return {
             "stage": "s2_sale_results",
             "run_date": run_date,
@@ -332,6 +369,8 @@ def run_stage2(
             if errors and any("cooldown" in e or "budget" in e for e in errors):
                 break
         requests_made = client.requests_made
+
+    _write_s2_confirmed(run_date, sale_date, sale_date_source, sorted(set(pending_courts)), len(items))
 
     # Write pending courts state for retry
     with open(pending_path, "w", encoding="utf-8") as f:

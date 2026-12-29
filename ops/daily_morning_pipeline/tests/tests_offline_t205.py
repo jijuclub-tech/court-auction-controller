@@ -209,7 +209,7 @@ class S1PartialTest(unittest.TestCase):
             self.assertIn(k, snap["items"], k)
         self.assertEqual(len(fake.calls), 1)
         self.assertTrue(all(c[3] for c in fake.calls))  # 전국 조회 표시
-        prog = json.load(open(os.path.join(self.s1.STATE_DIR, "s1_progress_2026-12-30.json")))
+        prog = json.load(open(self.s1._progress_path("2026-12-30")))
         self.assertEqual(prog["dates"]["2026-12-30"]["bid"]["000331"]["next_page"], 2)
 
     def test_resume_then_complete_compares(self):
