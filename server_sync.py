@@ -119,6 +119,10 @@ def _ack(handler,body):
                                       "acknowledged_events":0,"batch_sha256":digest,"replayed":True})
         rows=con.execute("SELECT seq,event_id,payload_sha256 FROM sync_outbox WHERE seq>? AND seq<=? ORDER BY seq",
                          (last,cursor)).fetchall()
+        if not rows or rows[-1]["seq"] != cursor:
+            con.execute("UPDATE sync_peer_state SET last_error=? WHERE peer_id=?",
+                        ("ACK_CURSOR_NOT_IN_OUTBOX",peer))
+            return handler._json(409,{"ok":False,"error":"cursor not in outbox","cursor":last})
         actual=_sha([[r["seq"],r["event_id"],r["payload_sha256"]] for r in rows])
         if not hmac.compare_digest(actual,digest):
             con.execute("UPDATE sync_peer_state SET last_error=? WHERE peer_id=?",
@@ -159,10 +163,22 @@ def _push(handler,body):
     conflict=None
     with handler.db_module() as con:
         con.execute("BEGIN IMMEDIATE")
+        state=_peer(con,peer)
+        if cursor < state["last_inbound_cursor"]:
+            return handler._json(409,{"ok":False,"error":"inbound cursor moved backwards",
+                                     "cursor":state["last_inbound_cursor"]})
+        seen={}
         for event_id,event_type,entity_key,payload,digest in normalized:
-            old=con.execute("""SELECT payload_sha256 FROM sync_inbox
+            identity=(event_type,entity_key,digest)
+            prior=seen.get(event_id)
+            if prior is not None and prior!=identity:
+                conflict=(event_id,prior[2],digest)
+                break
+            seen[event_id]=identity
+            old=con.execute("""SELECT event_type,entity_key,payload_sha256 FROM sync_inbox
               WHERE peer_id=? AND origin_id=? AND event_id=?""",(peer,origin,event_id)).fetchone()
-            if old and not hmac.compare_digest(old["payload_sha256"],digest):
+            if old and (old["event_type"]!=event_type or old["entity_key"]!=entity_key or
+                        not hmac.compare_digest(old["payload_sha256"],digest)):
                 conflict=(event_id,old["payload_sha256"],digest)
                 break
         if conflict:
