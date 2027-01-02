@@ -72,4 +72,56 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.push([self.ev()],1),None)
         self.assertEqual(self.h.response[0],403)
         self.assertEqual(self.count(),0)
+    def pull_at(self, after, limit=100):
+        s._pull(self.h, {'after':str(after),'limit':str(limit)})
+        self.assertEqual(self.h.response[0],200)
+        return self.h.response[1]
+    def ack_range(self, after, batch, digest=None):
+        return s._ack(self.h,dict(peer_id='main-server',from_cursor=after,
+            cursor=batch['cursor'],batch_sha256=batch['batch_sha256'] if digest is None else digest))
+    def seed(self,n):
+        with self.h.db_module() as c:
+            for i in range(n): s.enqueue(c,'auction_schedule_item',str(i),{'a':i})
+    def test_overlap_after_lost_ack_and_new_event(self):
+        self.seed(1)
+        first=self.pull_at(0)
+        self.assertEqual(self.ack_range(0,first)[0],200)
+        with self.h.db_module() as c: s.enqueue(c,'auction_schedule_item','new',{'a':'new'})
+        overlap=self.pull_at(0)
+        self.assertEqual(self.ack_range(0,overlap)[0],200)
+        self.assertEqual(self.state()['last_outbound_cursor'],overlap['cursor'])
+    def test_history_replay_preserves_progress(self):
+        self.seed(3)
+        all_rows=self.pull_at(0)
+        self.assertEqual(self.ack_range(0,all_rows)[0],200)
+        older=self.pull_at(0,1)
+        self.assertEqual(self.ack_range(0,older)[0],200)
+        self.assertEqual(self.state()['last_outbound_cursor'],all_rows['cursor'])
+        self.assertEqual(self.ack_range(0,older,'bad')[0],409)
+    def test_range_does_not_skip_prior_rows(self):
+        self.seed(3)
+        later=self.pull_at(1)
+        self.assertEqual(self.ack_range(1,later)[0],409)
+        self.assertEqual(self.state()['last_outbound_cursor'],0)
+    def test_range_bad_digest_and_future(self):
+        self.seed(2)
+        first=self.pull_at(0,1)
+        self.assertEqual(self.ack_range(0,first)[0],200)
+        both=self.pull_at(0)
+        self.assertEqual(self.ack_range(0,both,'bad')[0],409)
+        self.assertEqual(self.ack_range(0,dict(both,cursor=999))[0],409)
+        self.assertEqual(self.state()['last_outbound_cursor'],first['cursor'])
+    def test_range_empty_only_at_current_cursor(self):
+        self.seed(1)
+        b=self.pull_at(0)
+        self.assertEqual(self.ack_range(0,b)[0],200)
+        self.assertEqual(self.ack_range(0,dict(cursor=0,batch_sha256=s._sha([])))[0],409)
+        self.assertEqual(self.ack_range(1,self.pull_at(1))[0],200)
+    def test_range_invalid_start_is_rejected(self):
+        self.seed(1)
+        b=self.pull_at(0)
+        for start in [-1,True,2,"0"]:
+            self.assertIn(self.ack_range(start,b)[0],(400,409))
+        self.assertEqual((self.state() or {'last_outbound_cursor':0})['last_outbound_cursor'],0)
+
 if __name__=='__main__': unittest.main(verbosity=2)
