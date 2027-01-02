@@ -259,6 +259,21 @@ def run_stage1(
         pass
 
     prev_src, prev_items = load_previous_snapshot(run_date)
+    # 2027-01-02에만: 2027-01-01에 받지 못한 날짜를 먼저 조회한다. 완전히 없는 1/15를 가장 먼저.
+    # 이전 스냅샷에 있는 날짜는 이번에 못 받아도 이전 자료가 보존된다.
+    if run_date == "2027-01-02":
+        prev_complete = set()
+        try:
+            if prev_src and os.path.basename(prev_src).startswith("schedule_"):
+                with open(prev_src, encoding="utf-8") as f:
+                    prev_complete = set((json.load(f).get("coverage") or {}).get("complete_dates") or [])
+        except (OSError, ValueError):
+            prev_complete = set()
+        missing = [d for d in live_dates if d not in prev_complete]
+        head = [d for d in ("2027-01-15", "2027-01-16") if d in missing]
+        tail_missing = sorted((d for d in missing if d not in head), reverse=True)
+        first = head + tail_missing
+        live_dates = first + [d for d in live_dates if d not in first]
     errors = []
     requests_made = 0
     calendar_notices = []
@@ -364,6 +379,12 @@ def run_stage1(
                                     if ds:
                                         it["court_direct_status"] = ds
                                     it["bid_type"] = bid_type
+                                    it["court_observed_at"] = now_kst_str()
+                                    if r.get("xCordi") and r.get("yCordi"):
+                                        it["court_x"] = r.get("xCordi")
+                                        it["court_y"] = r.get("yCordi")
+                                    if r.get("mokmulSer") not in (None, ""):
+                                        it["court_object_no"] = str(r.get("mokmulSer"))
                                     if it.get("item_key"):
                                         prog["items"][it["item_key"]] = it
                                 if not rows or page * page_size >= int(bst.get("total_cnt") or 0):
@@ -504,6 +525,9 @@ def run_stage1(
     }
 
     if not dry_run:
+        # 같은 날 재실행으로 차이 파일이 바뀌어도 빠진 물건 기록을 보존한다.
+        import dropped_schedule
+        dropped_schedule.record_diff(diff_obj, PIPE_ROOT)
         if os.path.exists(snap_path):
             hist = os.path.join(PIPE_ROOT, "history", "snapshots")
             os.makedirs(hist, exist_ok=True)

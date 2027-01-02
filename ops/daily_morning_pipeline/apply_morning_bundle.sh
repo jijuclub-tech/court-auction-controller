@@ -29,6 +29,9 @@ from pathlib import Path
 KST = datetime.timezone(datetime.timedelta(hours=9))
 LIVE = Path("/home/jijuclub/bidguard-naver-map")
 GUARDED = {"취하", "취소", "기각"}
+# 일정 목록에서 빠졌지만 법원 결과가 확인되지 않은 물건. 취소·취하로 간주하지 않으며 가격 검사는 그대로 적용한다.
+PENDING_STATUS = "낙찰/취소 확인 중"
+PENDING_STATUSES = {PENDING_STATUS, "확인필요"}
 DIRECT = {"취하": "취하", "경매취하": "취하", "경매 취하": "취하",
           "경매신청취하": "취하", "경매신청 취하": "취하",
           "취소": "취소", "경매취소": "취소", "경매 취소": "취소",
@@ -141,12 +144,52 @@ def evidence_ok(evidence, key, status, sale_date):
     return False
 
 
+class PricePairs(list):
+    def __init__(self, values=(), announced=()):
+        super().__init__(values)
+        self.announced = list(announced or [])
+
+
+def attach_announced(prices, announced):
+    out = {}
+    for k in set(prices) | set(announced or {}):
+        out[k] = PricePairs(prices.get(k) or [], (announced or {}).get(k) or [])
+    return out
+
+
+def round_announced(d, pairs):
+    d = day(d)
+    if not d:
+        return set()
+    vals = {integer(p[0]) for p in (pairs or []) if len(p) > 2 and day(p[2]) == d and integer(p[0])}
+    for p in getattr(pairs, "announced", []) or []:
+        if len(p) > 1 and day(p[1]) == d and integer(p[0]):
+            vals.add(integer(p[0]))
+    return vals
+
+
 def reverted(old, new, pairs):
     a, b = integer(old.get("min_bid")), integer(new.get("min_bid"))
-    if not a or not b or a == b:
+    if not a or a == b:
         return False
     od, nd = day(old.get("auction_date")), day(new.get("auction_date"))
-    for pair in pairs or []:
+    pairs = pairs or []
+    current = round_announced(nd, pairs)
+    if od and nd and nd > od and b and current == {b}:
+        return False
+    confirmed = integer(new.get("_confirmed_min_bid"))
+    if od and od == nd and b and confirmed == b and b in current:
+        return False
+    if not b:
+        return a in round_announced(od, pairs) or any(integer(p[0]) == a for p in pairs)
+    current_pairs = [p for p in pairs if nd and len(p) > 2 and day(p[2]) == nd]
+    if od == nd and a in round_announced(od, pairs):
+        if any(integer(p[1]) == b for p in current_pairs):
+            return True
+    if od and nd and nd > od and current:
+        if any(integer(p[1]) == b for p in current_pairs):
+            return True
+    for pair in pairs:
         if a == integer(pair[0]) and b == integer(pair[1]):
             pd = day(pair[2]) if len(pair) > 2 else ""
             if nd and od and nd > od and pd and pd != nd:
@@ -156,7 +199,184 @@ def reverted(old, new, pairs):
     return False
 
 
-def compare(before, after, prices, evidence):
+def merge_price_maps(*maps):
+    out = {}
+    for source in maps:
+        for k, vals in (source or {}).items():
+            lst = out.setdefault(k, [])
+            for pair in vals or []:
+                if pair not in lst:
+                    lst.append(pair)
+    return out
+
+
+def load_apply_prices(data, v):
+    historical = data / "morning_status" / "price_pairs.json"
+    historical_ann = data / "morning_status" / "announced_prices.json"
+    ann = v.get("announced_prices", {})
+    if not isinstance(ann, dict):
+        raise RuntimeError("공고 최저가 검증 자료 형식 오류")
+    plain = merge_price_maps(rj(historical) if historical.exists() else {}, v["price_pairs"])
+    combined_ann = merge_price_maps(rj(historical_ann) if historical_ann.exists() else {}, ann)
+    return plain, combined_ann, attach_announced(plain, combined_ann)
+
+
+def precheck_prices(before, bundle, v, prices):
+    guard = v.get("price_guard")
+    if guard is not None:
+        if not isinstance(guard, dict) or guard.get("ok") is not True or guard.get("remaining_price_regressions") != 0:
+            raise RuntimeError("박스의 공고 최저가 검사를 통과하지 못한 묶음")
+    shown = (v.get("price_check_display") or {}).get("items") or {}
+    bad = []
+    seen = set()
+    with tarfile.open(bundle, "r:gz") as tf:
+        f = tf.extractfile("incoming/auction_collected.jsonl")
+        if f is None:
+            raise RuntimeError("묶음에 경매 자료 없음")
+        for line in f:
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            k = r["case_key"]
+            if k in seen:
+                raise RuntimeError(f"중복 물건: {k}")
+            seen.add(k)
+            old = before["rows"].get(k)
+            new = dict(r)
+            confirmed = (shown.get(k) or {}).get("confirmed_min_bid")
+            if confirmed:
+                new["_confirmed_min_bid"] = confirmed
+            pairs = prices.get(k) or []
+            bad_price = old is not None and reverted(old, new, pairs)
+            court_ok = court_price_matches(v, k, r)
+            if court_ok:
+                bad_price = False
+            od = day(old.get("auction_date")) if old is not None else ""
+            nd = day(new.get("auction_date"))
+            if old is None or (od and nd and nd > od):
+                current = round_announced(nd, pairs)
+                b = integer(new.get("min_bid"))
+                if current and b not in current and any(
+                        len(p) > 2 and day(p[2]) == nd and integer(p[1]) == b for p in pairs):
+                    bad_price = True
+            if court_ok:
+                bad_price = False
+            if bad_price and k in ((v.get("court_priority") or {}).get("suppressed") or []):
+                if old is None:
+                    bad_price = False
+                elif integer(old.get("min_bid")) == integer(r.get("min_bid")) and day(old.get("auction_date")) == day(r.get("auction_date")):
+                    bad_price = False
+            if bad_price:
+                bad.append({"case_key": k, "before": old, "after": {
+                    "min_bid": r.get("min_bid"), "auction_date": r.get("auction_date")}})
+    return bad
+
+
+def court_fields(v, key, auction_date=None):
+    cp = v.get("court_priority") if isinstance(v, dict) else None
+    if not cp:
+        return {}
+    e = (cp.get("items") or {}).get(key) or {}
+    if auction_date and day(auction_date) and day(auction_date) != day(e.get("auction_date")):
+        return {}
+    return {f: x for f, x in (e.get("fields") or {}).items()
+            if isinstance(x, dict) and x.get("source") in ("court_schedule", "court_results")}
+
+
+def court_price_matches(v, key, row, field="min_bid"):
+    e = court_fields(v, key, row.get("auction_date")).get(field)
+    return bool(e and integer(e.get("value")) and integer(e.get("value")) == integer(row.get(field)))
+
+
+def check_court_row(k, r, e, db=True):
+    for f, x in e["fields"].items():
+        value = x.get("value")
+        if f in ("min_bid", "appraisal_value", "winning_bid"):
+            ok = integer(r.get(f)) == integer(value)
+        elif f == "auction_date":
+            ok = day(r.get(f)) == day(value)
+        elif f == "address":
+            actual = r.get("address") if db else (r.get("address_norm") or r.get("address_raw"))
+            ok = "".join(str(actual or "").split()) == "".join(str(value or "").split())
+        elif f == "location":
+            actual = None if r.get("lat") is None or r.get("lng") is None else [float(r["lat"]), float(r["lng"])]
+            ok = actual == value
+        else:
+            ok = True
+        if not ok:
+            raise RuntimeError(f"최신 법원 자료와 지도 자료 불일치: {k} {f}")
+
+
+def validate_court_priority(v, bundle):
+    cp = v.get("court_priority")
+    if cp is None:
+        return
+    if not isinstance(cp, dict) or cp.get("format") != 1 or not isinstance(cp.get("items"), dict):
+        raise RuntimeError("법원 우선 검증 자료 형식 오류")
+    for k, e in cp["items"].items():
+        if not isinstance(e, dict) or not day(e.get("auction_date")) or not isinstance(e.get("fields"), dict):
+            raise RuntimeError(f"법원 우선 검증 자료 형식 오류: {k}")
+        for f, x in e["fields"].items():
+            if not isinstance(x, dict) or x.get("source") not in ("court_schedule", "court_results"):
+                raise RuntimeError(f"법원 자료가 아닌 우선 근거: {k} {f}")
+            if f in ("min_bid", "appraisal_value", "winning_bid"):
+                n = x.get("value")
+                if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+                    raise RuntimeError(f"법원 가격 형식 오류: {k} {f}")
+    with tarfile.open(bundle, "r:gz") as tf:
+        with tf.extractfile("incoming/auction_collected.jsonl") as f:
+            seen = set()
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                k = r["case_key"]
+                e = cp["items"].get(k)
+                if e:
+                    seen.add(k)
+                    check_court_row(k, r, e, db=False)
+    missing = set(cp["items"]) - seen
+    if missing:
+        raise RuntimeError(f"법원 우선 대상 물건 없음: {sorted(missing)[:5]}")
+
+
+def court_db_rows(path):
+    c = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=20)
+    c.row_factory = sqlite3.Row
+    try:
+        return {r["case_key"]: dict(r) for r in c.execute(
+            "select case_key,auction_date,min_bid,appraisal_value,winning_bid,address,lat,lng from items")}
+    finally:
+        c.close()
+
+
+def court_db_changes(before, after, v):
+    changes = []
+    t = now()
+    for k, old in before.items():
+        new = after.get(k)
+        if new is None:
+            continue
+        fields = court_fields(v, k, new.get("auction_date"))
+        for f in ("min_bid", "appraisal_value", "winning_bid", "auction_date", "address", "location"):
+            if f == "location":
+                a = None if old.get("lat") is None or old.get("lng") is None else [old["lat"], old["lng"]]
+                b = None if new.get("lat") is None or new.get("lng") is None else [new["lat"], new["lng"]]
+            else:
+                a, b = old.get(f), new.get(f)
+            if a != b:
+                e = fields.get(f) or {}
+                changes.append({"case_key": k, "field": f, "old": a, "new": b,
+                                "source": e.get("source", "other_or_previous"),
+                                "source_file": e.get("file"), "source_observed_at": e.get("observed_at"),
+                                "time": t})
+    return changes
+
+
+CURRENT_COURT_VERIFICATION = {}
+
+
+def compare(before, after, prices, evidence, display=None):
     b, a = before["rows"], after["rows"]
     missing = set(b) - set(a)
     wins_changed = [k for k, v in before["wins"].items() if after["wins"].get(k) != v]
@@ -168,7 +388,9 @@ def compare(before, after, prices, evidence):
                 status_changed.append(k)
             if integer(old["min_bid"]) != integer(new["min_bid"]):
                 price_changed.append(k)
-                if reverted(old, new, prices.get(k)):
+                confirmed = (((display or {}).get("items") or {}).get(k) or {}).get("confirmed_min_bid")
+                check = dict(new, _confirmed_min_bid=confirmed) if confirmed else new
+                if reverted(old, check, prices.get(k)):
                     price_reverted.append(k)
         for f in ("status", "sale_result"):
             st = new.get(f)
@@ -177,6 +399,21 @@ def compare(before, after, prices, evidence):
                 if not evidence_ok(evidence, k, st, new.get("auction_date")):
                     unverified.append(k)
                     break
+    def confirmed_change(k):
+        new = a[k]
+        st = new.get("status")
+        for e in evidence.get(k, []) or []:
+            if e.get("source") not in ("court_schedule", "court_hearing", "court_raw"):
+                continue
+            if e.get("field") not in DIRECT_FIELDS or not str(e.get("value") or "").strip():
+                continue
+            ed, sd = day(e.get("sale_date")), day(new.get("auction_date"))
+            if ed and sd and ed != sd:
+                continue
+            if e.get("status") == st:
+                return st not in GUARDED or evidence_ok(evidence, k, st, new.get("auction_date"))
+        return False
+
     def details(keys):
         out = []
         for k in sorted(set(keys)):
@@ -194,13 +431,26 @@ def compare(before, after, prices, evidence):
 
     errors = []
     error_details = {}
+    cv = CURRENT_COURT_VERIFICATION
+    court_accepted = [k for k in price_changed if court_price_matches(cv, k, a[k])]
+    price_reverted = [k for k in price_reverted if not court_price_matches(cv, k, a[k])]
+    court_wins = []
+    for k in list(wins_changed):
+        if k in a and court_price_matches(cv, k, a[k], "winning_bid"):
+            court_wins.append(k)
+        elif k in a and k in b and not integer(a[k].get("winning_bid")):
+            e = court_fields(cv, k, a[k].get("auction_date")).get("auction_date")
+            if e and day(e.get("value")) > day(b[k].get("auction_date")):
+                court_wins.append(k)
+    removed_wins = sum(1 for k in court_wins if not integer(a[k].get("winning_bid")))
+    wins_changed = [k for k in wins_changed if k not in court_wins]
     if len(a) < len(b) or missing:
         error_details["missing_items"] = details(missing)
         errors.append(f"전체 건수 감소 또는 기존 물건 소실: before={len(b)}, after={len(a)}, missing={len(missing)}")
-    if len(after["wins"]) < len(before["wins"]) or wins_changed:
+    if len(after["wins"]) + removed_wins < len(before["wins"]) or wins_changed:
         error_details["winning_bid_changes"] = details(wins_changed)
         errors.append(f"기존 낙찰가 변경 또는 소실: {len(wins_changed)}건")
-    if len(price_changed) > len(b) * 0.10:
+    if len(price_changed) - len(court_accepted) > len(b) * 0.10:
         error_details["min_bid_changes"] = details(price_changed)
         errors.append(f"최저가 변경 {len(price_changed)}건: 전체 {len(b)}건의 10% 초과")
     if price_reverted:
@@ -235,7 +485,11 @@ def compare(before, after, prices, evidence):
         "status_changed": len(status_changed),
         "min_bid_changed": len(price_changed),
         "min_bid_reverted": len(price_reverted),
+        "court_min_bid_updated": len(court_accepted),
         "unverified_status_changes": len(unverified),
+        "confirmed_status_changes": sum(1 for k in status_changed if confirmed_change(k)),
+        "pending_status_changes": sum(1 for k in status_changed if a[k].get("status") in PENDING_STATUSES),
+        "pending_status_total": sum(1 for r in a.values() if r.get("status") in PENDING_STATUSES),
         "data_version_before": before["version"], "data_version": after["version"],
     }, errors
 
@@ -291,6 +545,37 @@ def restore(data, backup):
         p, target = original[rel], data / rel
         if not target.exists() or sha(p) != sha(target):
             atom_copy(p, target)
+
+
+def check_status_only(before, bundle, v):
+    expected = set(v.get("dropped_schedule_keys") or [])
+    seen = set()
+    with tarfile.open(bundle, "r:gz") as tf:
+        with tf.extractfile("incoming/auction_collected.jsonl") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                k = r.get("case_key")
+                seen.add(k)
+                old = before["rows"].get(k)
+                st = r.get("status")
+                if old is None:
+                    continue
+                # 기존 입력과 DB의 차이는 병합 후 실제 DB에서 검사한다.
+                if old.get("status") != st and k in expected:
+                    allowed = PENDING_STATUSES | {"낙찰", "유찰", "취소", "취하", "변경", "정지", "기각"}
+                    if st not in allowed:
+                        raise RuntimeError(f"허용되지 않은 상태: {k} {st}")
+                    if st not in PENDING_STATUSES:
+                        good = any(e.get("status") == st and e.get("source") in ("court_schedule", "court_hearing", "court_raw")
+                                   and e.get("field") in DIRECT_FIELDS and str(e.get("value") or "").strip()
+                                   and day(e.get("sale_date")) == day(r.get("auction_date"))
+                                   for e in v["confirmed_status"].get(k, []) or [])
+                        if not good or (st in GUARDED and not evidence_ok(v["confirmed_status"], k, st, r.get("auction_date"))):
+                            raise RuntimeError(f"법원 근거 없는 상태 변경: {k}")
+    if set(before["rows"]) and not set(v.get("dropped_schedule_keys") or []) <= seen:
+        raise RuntimeError("묶음에 대상 물건이 없음")
 
 
 def full_rows(path):
@@ -430,6 +715,9 @@ def main():
             raise RuntimeError("apply_morning_bundle이 이미 실행 중임")
 
         v = precheck(date, bundle, verification)
+        validate_court_priority(v, bundle)
+        CURRENT_COURT_VERIFICATION.clear()
+        CURRENT_COURT_VERIFICATION.update(v)
         result["sha256_ok"] = True
         result["sha256"] = v["bundle_sha256"]
 
@@ -442,8 +730,43 @@ def main():
         before = snapshot(data)
         result.update(total_before=len(before["rows"]), winning_before=len(before["wins"]),
                       data_version_before=before["version"])
+        # 가져오기 전에 실제 지도 DB와 비교한다. 되돌림이 1건이라도 있으면 반영하지 않는다.
+        plain_prices, announced_prices, prices = load_apply_prices(data, v)
+        pre_bad = precheck_prices(before, bundle, v, prices)
+        result["precheck_min_bid_reverted"] = len(pre_bad)
+        if pre_bad:
+            result["precheck_error_details"] = {"min_bid_reverted": pre_bad}
+            raise RuntimeError(f"반영 전 검사: 공고 최저가가 목록 최저가로 되돌아감 {len(pre_bad)}건: "
+                               + ", ".join(d["case_key"] for d in pre_bad[:10]))
+        if v.get("dropped_schedule_only") and not dry:
+            check_status_only(before, bundle, v)
         if dry:
+            # 상태 변경 예정 건수를 미리 보고한다. 실제 가격 검사와 검증은 기존 경로를 그대로 사용한다.
+            planned, pending_planned, guarded_bad = 0, 0, []
+            _dry_keys = set(v.get("dropped_schedule_keys") or [])
+            with tarfile.open(bundle, "r:gz") as tf:
+                with tf.extractfile("incoming/auction_collected.jsonl") as f:
+                    for line in f:
+                        if not line.strip():
+                            continue
+                        r = json.loads(line)
+                        k = r.get("case_key")
+                        old = before["rows"].get(k)
+                        st = r.get("status")
+                        if (not v.get("dropped_schedule_only") or k in _dry_keys) and old is not None and st and old.get("status") != st:
+                            planned += 1
+                            if st in PENDING_STATUSES:
+                                pending_planned += 1
+                            if st in GUARDED and not evidence_ok(v["confirmed_status"], k, st, r.get("auction_date")):
+                                guarded_bad.append(k)
+            result.update(planned_status_changes=planned, planned_pending_status_changes=pending_planned,
+                          planned_unverified_status_changes=len(guarded_bad))
+            if v.get("dropped_schedule_only"):
+                # 이 일회성 상태 변경 묶음은 물건·가격·매각일을 바꿀 수 없다.
+                check_status_only(before, bundle, v)
             result.update(ok=True, dry_run=True, http=health(port)[0], data_version=before["version"])
+            if guarded_bad and v.get("dropped_schedule_only"):
+                raise RuntimeError(f"미검증 상태 변경: {len(guarded_bad)}건")
             exit_code = 0
         else:
             initial = health(port)
@@ -467,13 +790,13 @@ def main():
             before = snapshot(backup / "data")
 
             historical = data / "morning_status" / "price_pairs.json"
-            prices = {}
-            for source in ((rj(historical) if historical.exists() else {}), v["price_pairs"]):
-                for k, pairs in source.items():
-                    lst = prices.setdefault(k, [])
-                    for pair in pairs:
-                        if pair not in lst:
-                            lst.append(pair)
+            if sha(frozen) != v["bundle_sha256"]:
+                raise RuntimeError("반영 직전 묶음 SHA-256 불일치")
+            pre_bad = precheck_prices(before, frozen, v, prices)
+            if pre_bad:
+                result["precheck_min_bid_reverted"] = len(pre_bad)
+                result["precheck_error_details"] = {"min_bid_reverted": pre_bad}
+                raise RuntimeError(f"반영 전 검사: 공고 최저가 되돌림 {len(pre_bad)}건")
 
             mutated = True
             env = dict(os.environ)
@@ -501,11 +824,51 @@ def main():
                 atom_json(status_dir / f"map_morning_status_{date}.json", v["morning_status"])
                 atom_json(status_dir / "latest.json", v["morning_status"])
                 atom_json(status_dir / "price_check_display.json", v["price_check_display"])
-                atom_json(historical, prices)
+                atom_json(historical, plain_prices)
+                if announced_prices:
+                    atom_json(data / "morning_status" / "announced_prices.json", announced_prices)
 
             def verify():
                 after = snapshot(data)
-                counts, errs = compare(before, after, prices, v["confirmed_status"])
+                counts, errs = compare(before, after, prices, v["confirmed_status"], v.get("price_check_display"))
+                if v.get("court_priority"):
+                    db_before = court_db_rows(backup / "data" / "map_items.sqlite")
+                    db_after = court_db_rows(data / "map_items.sqlite")
+                    mismatches = []
+                    for k, e in v["court_priority"]["items"].items():
+                        try:
+                            if k not in db_after:
+                                raise RuntimeError(f"법원 우선 대상 물건 없음: {k}")
+                            check_court_row(k, db_after[k], e, db=True)
+                        except RuntimeError as exc:
+                            mismatches.append(str(exc))
+                    if mismatches:
+                        errs.append(f"법원 자료 반영 불일치 {len(mismatches)}건: " + "; ".join(mismatches[:5]))
+                    changes = court_db_changes(db_before, db_after, v)
+                    field_counts = {}
+                    for x in changes:
+                        field_counts[x["field"]] = field_counts.get(x["field"], 0) + 1
+                    price_changes = [x for x in changes if x["field"] in ("min_bid", "appraisal_value", "winning_bid")]
+                    counts["court_priority"] = {
+                        "updated_items": len({x["case_key"] for x in changes}),
+                        "price_updated_items": len({x["case_key"] for x in price_changes}),
+                        "price_updated_from_court": len({x["case_key"] for x in price_changes
+                                                        if x["source"] in ("court_schedule", "court_results")}),
+                        "fields": field_counts,
+                        "held_items": (v["court_priority"].get("summary") or {}).get("held_items", 0),
+                        "changes_file": str(backup / "court_changes.jsonl"),
+                    }
+                    with open(backup / "court_changes.jsonl", "w", encoding="utf-8") as out:
+                        for x in changes:
+                            out.write(json.dumps(x, ensure_ascii=False, separators=(",", ":")) + chr(10))
+                if v.get("dropped_schedule_only"):
+                    expected = set(v.get("dropped_schedule_keys") or [])
+                    br, ar = before["rows"], after["rows"]
+                    outside = [k for k in br if k in ar and br[k].get("status") != ar[k].get("status") and k not in expected]
+                    changed_data = [k for k in br if k in ar and any(br[k].get(f) != ar[k].get(f)
+                                    for f in ("min_bid", "winning_bid", "auction_date"))]
+                    if outside or changed_data or set(br) != set(ar):
+                        errs.append(f"상태 전용 반영 검사 실패: 대상 외 상태 {len(outside)}, 가격·매각일 {len(changed_data)}, 물건 목록 차이 {len(set(br)^set(ar))}")
                 shown_items = v.get("price_check_display", {}).get("items") or {}
                 for entries in counts["error_details"].values():
                     for d in entries:
@@ -551,6 +914,12 @@ def main():
             if errors:
                 result["errors"] = list(dict.fromkeys(errors))
                 raise RuntimeError("반영 후 검증 실패")
+            if v.get("court_priority") and (backup / "court_changes.jsonl").exists():
+                with open(root / "court_priority_changes.jsonl", "a", encoding="utf-8") as out:
+                    with open(backup / "court_changes.jsonl", encoding="utf-8") as src:
+                        for line in src:
+                            x = json.loads(line)
+                            out.write(json.dumps({"run_date": date, **x}, ensure_ascii=False, separators=(",", ":")) + chr(10))
             result["ok"] = True
             exit_code = 0
     except BaseException as exc:

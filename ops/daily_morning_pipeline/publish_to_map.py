@@ -17,6 +17,7 @@
     publish/map_morning_status_<날짜>.json 으로 만들어 DREAMSYS 지도 폴더 data/morning_status/ 에 둔다.
     (지도 DB 열에는 넣지 않는다. 화면 표시는 지도 프로그램 수정이 필요해 하지 않았다.)
   - removed 는 취소·변경으로 쓰지 않는다.
+  - 2027-01-01부터 removed 물건은 확정 근거가 없으면 「낙찰/취소 확인 중」으로 표시한다(dropped_schedule.py).
 """
 import argparse
 import datetime
@@ -290,7 +291,8 @@ def prepare_dated_transfer(run_date, bundle, status_path, before_backup):
     os.makedirs(guard_dir, exist_ok=True)
     ledger_path = os.path.join(guard_dir, "status_ledger.json")
     reference_path = os.path.join(guard_dir, "reference.jsonl.gz")
-    prices, evidence = guard.scan_saved(MAP_ROOT, PIPE_ROOT, run_date)
+    announced = {}
+    prices, evidence = guard.scan_saved(MAP_ROOT, PIPE_ROOT, run_date, announced_out=announced)
 
     import gzip
     if MAP_ROOT not in sys.path:
@@ -316,7 +318,9 @@ def prepare_dated_transfer(run_date, bundle, status_path, before_backup):
         target = os.path.join(MAP_DATA, "incoming", "auction_collected.jsonl")
         rows = guard.load_jsonl(target)
         clean, corrected = guard.sanitize_rows(rows, reference, evidence, ledger)
-        if corrected:
+        import dropped_schedule
+        clean, dropped_changed = dropped_schedule.apply(run_date, clean, evidence)
+        if corrected or dropped_changed:
             guard.write_jsonl(target, clean)
             try:
                 import pipeline
@@ -343,14 +347,50 @@ def prepare_dated_transfer(run_date, bundle, status_path, before_backup):
     dated = os.path.join(TRANSFER_DIR, run_date)
     os.makedirs(dated, exist_ok=True)
     tb = os.path.join(dated, "morning_bundle.tar.gz")
-    shutil.copy2(bundle, tb + ".tmp")
-
     status = guard.read_json(status_path)
     display_path = os.path.join(PUB_DIR, "price_check_display.json")
     display = guard.read_json(display_path)
-    manifest_items = {}
-    with tarfile.open(tb + ".tmp", "r:gz") as tf:
-        manifest_items = json.load(tf.extractfile("bundle_manifest.json"))
+
+    import auto_price_guard
+    price_ledger = os.path.join(guard_dir, "price_ledger.json.gz")
+    price_report = os.path.join(dated, "price_guard_report.json")
+    blocked_path = os.path.join(dated, "price_guard_blocked.json")
+    candidate = tb + ".tmp"
+    fcntl_lock = open(os.path.join(guard_dir, ".price_guard.lock"), "a")
+    try:
+        fcntl.flock(fcntl_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        fcntl_lock.close()
+        raise RuntimeError("공고 최저가 보정 작업이 이미 실행 중") from exc
+    try:
+        shutil.copy2(bundle, candidate)
+        try:
+            import court_priority
+            (manifest_items, prices, announced, new_price_ledger, price_result,
+             display, court_evidence, court_held) = court_priority.prepare(
+                candidate, price_ledger, prices, announced, display, price_report, run_date,
+                previous_bundle=os.path.join(TRANSFER_DIR, "morning_latest.tar.gz"))
+            price_result["_court_evidence"] = court_evidence
+            price_result["_court_suppressed"] = court_held
+        except Exception as exc:
+            # 이전 전송 묶음은 보존하되, 실패한 실행의 묶음을 보내지 않도록 기록을 남긴다.
+            guard.atomic_json(blocked_path, {"run_date": run_date, "blocked_at": now_str(),
+                                             "error": str(exc), "report": price_report})
+            if os.path.exists(candidate):
+                os.remove(candidate)  # 이번 실행에서 만든 임시 복사본만 지운다.
+            raise
+        return finish_dated_transfer(
+            run_date, dated, tb, status, display, manifest_items, prices, announced,
+            evidence, corrected, price_ledger, new_price_ledger, price_result, price_report, blocked_path)
+    finally:
+        fcntl_lock.close()
+
+
+def finish_dated_transfer(run_date, dated, tb, status, display, manifest_items, prices, announced,
+                          evidence, corrected, price_ledger, new_price_ledger, price_result,
+                          price_report, blocked_path):
+    import map_guard as guard
+    import auto_price_guard
     verification = {
         "format": 1,
         "run_date": run_date,
@@ -360,14 +400,35 @@ def prepare_dated_transfer(run_date, bundle, status_path, before_backup):
         "morning_status": status,
         "price_check_display": display,
         "price_pairs": prices,
+        "announced_prices": announced,
+        "price_guard": {"format": 1, "ok": True, "corrected": price_result["corrected"],
+                        "new_announced": price_result["new_announced"],
+                        "remaining_price_regressions": price_result["remaining_price_regressions"]},
         "confirmed_status": evidence,
         "blocked_status_count": len(corrected),
     }
+    if price_result.get("_court_evidence") is not None:
+        import court_priority
+        verification["court_priority"] = {
+            "format": 1,
+            "summary": price_result["court_priority"],
+            "suppressed": price_result.get("_court_suppressed") or [],
+            "items": price_result["_court_evidence"],
+        }
+        court_priority.append_log(
+            os.path.join(os.path.dirname(price_ledger), "court_priority_changes.jsonl"),
+            price_result, run_date)
     tv = os.path.join(dated, "verification.json")
     # 먼저 기존 검증 파일을 무효화하지 않도록, 검증값이 맞지 않으면 DREAMSYS가 가져오기 전에 멈춘다.
+    # 전송 전에 보정된 값을 다음 묶음의 비교 기준으로 저장한다.
+    auto_price_guard.save_ledger(price_ledger, new_price_ledger)
     os.replace(tb + ".tmp", tb)
     guard.atomic_json(tv, verification, compact=True)
+    if os.path.exists(blocked_path):
+        # 차단 기록은 지우지 않고 해제된 기록으로 이름을 바꾼다.
+        os.replace(blocked_path, os.path.join(dated, f"price_guard_blocked_resolved_{stamp()}.json"))
     return {
+        "price_guard": {**verification["price_guard"], "report": price_report},
         "bundle": tb,
         "verification": tv,
         "sha256": verification["bundle_sha256"],
@@ -376,7 +437,35 @@ def prepare_dated_transfer(run_date, bundle, status_path, before_backup):
         "blocked_status": corrected,
         "confirmed_status_items": len(evidence),
         "price_pair_items": len(prices),
+        **({"court_priority": price_result["court_priority"]} if "court_priority" in price_result else {}),
     }
+
+
+def unexplained_winning_changes(before, db_path=None):
+    """법원 매각결과가 확인한 낙찰가 수정은 허용하고 나머지는 반환한다."""
+    db_path = db_path or os.path.join(MAP_DATA, "map_items.sqlite")
+    current = db_stats(db_path)["winning"]
+    changed = [k for k, v in before["winning"].items() if current.get(k) != v]
+    if not changed:
+        return []
+    import court_priority
+    court = court_priority.load_court(
+        datetime.datetime.now(KST).date().isoformat(),
+        previous=(court_priority.pg.load_ledger(
+            os.path.join(PIPE_ROOT, "snapshots", "map_guard", "price_ledger.json.gz")).get("court_priority")))
+    c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        remaining = []
+        for k in changed:
+            row = c.execute("select auction_date, winning_bid from items where case_key=?", (k,)).fetchone()
+            rec = court.get(k) or {}
+            e = (rec.get("fields") or {}).get("winning_bid") or {}
+            if row and e.get("source") == "court_results" and row[1] == e.get("value") and str(row[0] or "").replace("-", "") == str(rec.get("auction_date") or "").replace("-", ""):
+                continue
+            remaining.append(k)
+        return remaining
+    finally:
+        c.close()
 
 
 def main():
@@ -414,7 +503,7 @@ def main():
     after = db_stats(os.path.join(MAP_DATA, "map_items.sqlite"))
     report["box_after"] = {k: after[k] for k in ("total_items", "data_version", "winning_count")}
     lost_keys = before["keys"] - after["keys"]
-    lost_wins = [k for k, v in before["winning"].items() if after["winning"].get(k) != v]
+    lost_wins = unexplained_winning_changes(before)
     if lost_keys or lost_wins or after["total_items"] < before["total_items"]:
         report["ok"] = False
         report["abort"] = f"건수 감소 또는 낙찰가 소실: 사라진 물건 {len(lost_keys)}, 낙찰가 변경·소실 {len(lost_wins)}"
@@ -437,7 +526,7 @@ def main():
         return 4
     # 내보내기 과정의 재동기화로 줄었는지 다시 확인
     final = db_stats(os.path.join(MAP_DATA, "map_items.sqlite"))
-    lost_wins = [k for k, v in before["winning"].items() if final["winning"].get(k) != v]
+    lost_wins = unexplained_winning_changes(before)
     bkeys = bundle_collected_keys(bundle)
     if lost_wins or final["total_items"] < before["total_items"] or not before["keys"] <= (bkeys | final["keys"]):
         report["ok"] = False
@@ -449,20 +538,26 @@ def main():
     except Exception as exc:
         report["ok"] = False
         report["abort"] = f"상태 근거 확인 또는 전송 파일 생성 실패: {type(exc).__name__}: {exc}"
+        # 이전 성공 기록이 남아 있어 다음 단계가 진행되지 않도록 실패를 기록한다.
+        os.makedirs(os.path.join(PIPE_ROOT, "runs"), exist_ok=True)
+        with open(os.path.join(PIPE_ROOT, "runs", f"map_publish_{a.date}.json"), "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=1)
         print(json.dumps(report, ensure_ascii=False, indent=1))
         return 6
     report["transfer"] = transfer
     final = db_stats(os.path.join(MAP_DATA, "map_items.sqlite"))
-    if final["total_items"] < before["total_items"] or any(
-            final["winning"].get(k) != v for k, v in before["winning"].items()):
+    if final["total_items"] < before["total_items"] or unexplained_winning_changes(before):
         report["ok"] = False
         report["abort"] = "상태 보정 뒤 건수 감소 또는 낙찰가 변경"
         print(json.dumps(report, ensure_ascii=False, indent=1))
         return 7
     latest = os.path.join(TRANSFER_DIR, "morning_latest.tar.gz")
-    shutil.copy2(bundle, latest + ".tmp")
+    # latest도 공고 최저가 보정을 마친 전송 묶음과 같게 한다.
+    transfer_bundle = transfer["bundle"]
+    shutil.copy2(transfer_bundle, latest + ".tmp")
     os.replace(latest + ".tmp", latest)
-    report["bundle"] = {"path": bundle, "latest": latest, "sha256": sha256(bundle), "bytes": os.path.getsize(bundle)}
+    report["bundle"] = {"path": transfer_bundle, "original_export": bundle, "latest": latest,
+                        "sha256": sha256(transfer_bundle), "bytes": os.path.getsize(transfer_bundle)}
     report["box_final"] = {k: final[k] for k in ("total_items", "data_version", "winning_count")}
     report["dreamsys_next"] = [
         f"CopyFromBox: {transfer['bundle']} -> /home/jijuclub/morning_{a.date}.tar.gz",

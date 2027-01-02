@@ -578,6 +578,10 @@ def excluded(path,include_price_recheck=False):
         return True
     p=Path(path)
     parts=[x.lower() for x in p.parts]
+    # 일정 제외 물건의 확인 자료는 dropped_schedule.py가 상태만 반영한다. 가격 입력으로 읽지 않는다.
+    if ("top100_pipeline_20270101" in parts or "dropped_hearings" in parts
+            or p.name.lower().startswith("dropped_schedule_status")):
+        return True
     for x in parts:
         if x in SKIP_DIRS or x.startswith(".") and x not in (".",):
             return True
@@ -733,6 +737,55 @@ def merge_record(old,new):
     if new.get("status")=="진행" and not changed_round and old.get("status") in ("낙찰","유찰","취소","취하","변경","정지") and old_date==new_date:
         # 같은 매각기일의 확정 결과를 단순 일정 목록이 되돌리지 않는다.
         out["status"]=old["status"]
+    return out
+
+
+_merge_record_before_court_priority = merge_record
+
+def merge_record(old,new):
+    """병합 뒤에도 확인된 최신 법원 값을 유지한다. 다른 출처는 법원 값을 덮지 않는다."""
+    out=_merge_record_before_court_priority(old,new)
+    if old is None:
+        return out
+    incoming=new.get("court_priority") if isinstance(new.get("court_priority"),dict) else None
+    existing=old.get("court_priority") if isinstance(old.get("court_priority"),dict) else None
+    cp=existing
+    if incoming:
+        if not cp or (incoming.get("auction_date") or "") >= (cp.get("auction_date") or ""):
+            cp=incoming
+    if not cp:
+        return out
+    court_date=cp.get("auction_date") or ""
+    out["court_priority"]=cp
+    fields=cp.get("fields") or {}
+    trusted={}
+    for name,e in fields.items():
+        if isinstance(e,dict) and e.get("source") in ("court_schedule","court_results"):
+            trusted[name]=e
+    if "auction_date" in trusted:
+        out["auction_date"]=court_date
+        if (old.get("auction_date") or "") and court_date>(old.get("auction_date") or ""):
+            for name in ("winning_bid","winning_date","sale_result"):
+                out[name]=new.get(name) if (new.get("auction_date") or "")==court_date else None
+    for name in ("min_bid","appraisal_value","winning_bid"):
+        if name in trusted:
+            out[name]=trusted[name]["value"]
+    if "address" in trusted and trusted["address"].get("value"):
+        ad=trusted["address"]["value"]
+        out["address_norm"]=ad
+        if "address_raw" in new and new.get("court_priority")==cp:
+            out["address_raw"]=new["address_raw"]
+        elif old.get("address_norm")==ad:
+            out["address_raw"]=old.get("address_raw") or ad
+        else:
+            out["address_raw"]=ad
+    if "location" in trusted:
+        e=trusted["location"]
+        c=e.get("value")
+        if isinstance(c,list) and len(c)==2:
+            out.update(lat=c[0],lng=c[1],coord_precision=e.get("precision") or "exact")
+        elif c is None:
+            out.update(lat=None,lng=None,coord_precision="pending")
     return out
 
 def load_known(data_dir):
@@ -957,6 +1010,14 @@ def save_collection(result,data_dir,output_name="auction_collected.jsonl"):
     inc=data_dir/"incoming"
     inc.mkdir(parents=True,exist_ok=True)
     target=inc/output_name
+    if output_name=="auction_collected.jsonl" and data_dir.resolve()==Path("/workspace/bidguard-shared/ops/naver_auction_map/data"):
+        import sys, datetime
+        pipe="/workspace/bidguard-shared/ops/daily_morning_pipeline"
+        if pipe not in sys.path:
+            sys.path.insert(0,pipe)
+        import dropped_schedule
+        kept, _ = dropped_schedule.apply(datetime.datetime.now(KST).date().isoformat(), result["items"])
+        result=dict(result, items=kept)
     content="".join(json.dumps(r,ensure_ascii=False,sort_keys=True,separators=(",",":"))+"\n" for r in result["items"])
     changed=not target.exists() or target.read_text(encoding="utf-8")!=content
     if changed:

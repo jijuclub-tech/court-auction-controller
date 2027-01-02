@@ -142,7 +142,8 @@ def pipeline_evidence(pipe_root=PIPE_ROOT, run_date=None):
                 if not heard or not current or heard < current:
                     continue
                 _add(evidence, key_of(it), EXACT[v], current, "dxdyRslt", v, "court_hearing")
-    return evidence
+    import dropped_schedule
+    return dropped_schedule.add_evidence(evidence, pipe_root)
 
 
 def matches(evidence, key, status, sale_date=None):
@@ -161,7 +162,7 @@ def matches(evidence, key, status, sale_date=None):
     return False
 
 
-def scan_saved(map_root, pipe_root=PIPE_ROOT, run_date=None):
+def scan_saved(map_root, pipe_root=PIPE_ROOT, run_date=None, announced_out=None):
     """이미 저장된 법원 원자료에서 공고/목록 최저가 쌍과 직접 상태값을 모은다."""
     if map_root not in sys.path:
         sys.path.insert(0, map_root)
@@ -172,6 +173,11 @@ def scan_saved(map_root, pipe_root=PIPE_ROOT, run_date=None):
 
     def add_price(k, a, m, sd):
         a, m = integer(a), integer(m)
+        if announced_out is not None and a and norm_date(sd):
+            info = [a, norm_date(sd)]
+            known = announced_out.setdefault(k, [])
+            if info not in known:
+                known.append(info)
         if a and m and a != m:
             row = [a, m, norm_date(sd)]
             lst = prices.setdefault(k, [])
