@@ -103,9 +103,47 @@ def _ack(handler,body):
     digest=str(body.get("batch_sha256") or "")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}",peer) or type(cursor) is not int or cursor<0:
         return handler._json(400,{"ok":False,"error":"peer_id and non-negative cursor required"})
+    # Optional explicit range enables verified overlapping/historical replay.
+    # Legacy clients retain the original ACK rules.
+    start=body.get("from_cursor")
+    explicit="from_cursor" in body
+    if explicit and (type(start) is not int or start<0 or start>cursor):
+        return handler._json(400,{"ok":False,"error":"invalid from_cursor"})
     with handler.db_module() as con:
+        con.execute("BEGIN IMMEDIATE")
         state=_peer(con,peer)
         last=state["last_outbound_cursor"]
+        if explicit:
+            if start>last:
+                return handler._json(409,{"ok":False,"error":"unacknowledged gap","cursor":last})
+            if start and start<last and not con.execute(
+                    "SELECT 1 FROM sync_outbox WHERE seq=?",(start,)).fetchone():
+                return handler._json(409,{"ok":False,"error":"start cursor unavailable","cursor":last})
+            rows=con.execute("SELECT seq,event_id,payload_sha256 FROM sync_outbox WHERE seq>? AND seq<=? ORDER BY seq LIMIT 501",
+                             (start,cursor)).fetchall()
+            if len(rows)>500 or (cursor>start and (not rows or rows[-1]["seq"]!=cursor)) or (cursor==start and cursor!=last):
+                return handler._json(409,{"ok":False,"error":"invalid or unavailable ACK range","cursor":last})
+            actual=_sha([[r["seq"],r["event_id"],r["payload_sha256"]] for r in rows])
+            if not hmac.compare_digest(actual,digest):
+                con.execute("UPDATE sync_peer_state SET last_error=? WHERE peer_id=?",
+                            ("ACK_BATCH_HASH_MISMATCH",peer))
+                return handler._json(409,{"ok":False,"error":"batch hash mismatch","expected":actual})
+            if cursor<last:
+                # Historical digest verified; do not rewind, overwrite the current
+                # checkpoint or claim a fresh catch-up from an old snapshot.
+                return handler._json(200,{"ok":True,"peer_id":peer,"acknowledged_cursor":cursor,
+                    "acknowledged_events":0,"batch_sha256":actual,"replayed":True,"committed_cursor":last})
+            count=sum(r["seq"]>last for r in rows)
+            if cursor>last:
+                con.execute("""UPDATE sync_peer_state SET last_outbound_at=?,last_outbound_cursor=?,
+                    last_outbound_count=?,last_outbound_sha256=?,last_error='' WHERE peer_id=?""",
+                    (_now(),cursor,count,actual,peer))
+            else:
+                con.execute("UPDATE sync_peer_state SET last_outbound_at=?,last_outbound_count=0,last_error='' WHERE peer_id=?",
+                            (_now(),peer))
+            con.commit()
+            return handler._json(200,{"ok":True,"peer_id":peer,"acknowledged_cursor":cursor,
+                "acknowledged_events":count,"batch_sha256":actual,"replayed":count==0,"committed_cursor":max(last,cursor)})
         if cursor<last:
             return handler._json(409,{"ok":False,"error":"sync cursor moved backwards","cursor":last})
         if cursor==last:
@@ -119,6 +157,10 @@ def _ack(handler,body):
                                       "acknowledged_events":0,"batch_sha256":digest,"replayed":True})
         rows=con.execute("SELECT seq,event_id,payload_sha256 FROM sync_outbox WHERE seq>? AND seq<=? ORDER BY seq",
                          (last,cursor)).fetchall()
+        if not rows or rows[-1]["seq"] != cursor:
+            con.execute("UPDATE sync_peer_state SET last_error=? WHERE peer_id=?",
+                        ("ACK_CURSOR_NOT_IN_OUTBOX",peer))
+            return handler._json(409,{"ok":False,"error":"cursor not in outbox","cursor":last})
         actual=_sha([[r["seq"],r["event_id"],r["payload_sha256"]] for r in rows])
         if not hmac.compare_digest(actual,digest):
             con.execute("UPDATE sync_peer_state SET last_error=? WHERE peer_id=?",
@@ -159,10 +201,22 @@ def _push(handler,body):
     conflict=None
     with handler.db_module() as con:
         con.execute("BEGIN IMMEDIATE")
+        state=_peer(con,peer)
+        if cursor < state["last_inbound_cursor"]:
+            return handler._json(409,{"ok":False,"error":"inbound cursor moved backwards",
+                                     "cursor":state["last_inbound_cursor"]})
+        seen={}
         for event_id,event_type,entity_key,payload,digest in normalized:
-            old=con.execute("""SELECT payload_sha256 FROM sync_inbox
+            identity=(event_type,entity_key,digest)
+            prior=seen.get(event_id)
+            if prior is not None and prior!=identity:
+                conflict=(event_id,prior[2],digest)
+                break
+            seen[event_id]=identity
+            old=con.execute("""SELECT event_type,entity_key,payload_sha256 FROM sync_inbox
               WHERE peer_id=? AND origin_id=? AND event_id=?""",(peer,origin,event_id)).fetchone()
-            if old and not hmac.compare_digest(old["payload_sha256"],digest):
+            if old and (old["event_type"]!=event_type or old["entity_key"]!=entity_key or
+                        not hmac.compare_digest(old["payload_sha256"],digest)):
                 conflict=(event_id,old["payload_sha256"],digest)
                 break
         if conflict:
